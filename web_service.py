@@ -6,6 +6,9 @@ import time
 import subprocess
 from pathlib import Path
 
+from dotenv import load_dotenv
+load_dotenv()
+
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from flask import Flask, request, jsonify, send_from_directory, g
@@ -61,13 +64,13 @@ SCHEMA_SQL = '''
 
 
 def _db_params():
-    """Параметры подключения берутся только из переменных окружения."""
+    """Параметры подключения берутся из переменных окружения."""
     return {
-        'host': os.environ['DB_HOST'],
+        'host': os.environ.get('DB_HOST', 'localhost'),
         'port': os.environ.get('DB_PORT', '5432'),
-        'dbname': os.environ['DB_NAME'],
-        'user': os.environ['DB_USER'],
-        'password': os.environ['DB_PASSWORD'],
+        'dbname': os.environ.get('DB_NAME') or os.environ.get('пDB_NAME', 'videos'),
+        'user': os.environ.get('DB_USER', 'video_user'),
+        'password': os.environ.get('DB_PASSWORD', 'video_pass'),
     }
 
 
@@ -403,23 +406,31 @@ def upload_companies():
 def list_companies():
     status_param = request.args.get('status')
     status_val = None
+    filter_null = False
+
     if status_param is not None:
-        try:
-            status_val = int(status_param)
-        except ValueError:
-            return jsonify({'error': 'Invalid status parameter'}), 400
+        trimmed = status_param.strip().lower()
+        if trimmed in ('null', 'none', 'pending'):
+            filter_null = True
+        else:
+            try:
+                status_val = int(status_param)
+            except ValueError:
+                return jsonify({'error': 'Invalid status parameter'}), 400
 
     db = get_db()
 
     query = '''
         SELECT id, company_name, language, country, postcode, city, street, house_no,
                web, status, impressum_url, legal_name, postal_address, handelsregister,
-               vat_number, phone, email, responsible_person, created_at, updated_at
+               vat_number, phone, email, responsible_person, raw_json, created_at, updated_at
         FROM companies
     '''
     params = []
 
-    if status_val is not None:
+    if filter_null:
+        query += ' WHERE status IS NULL'
+    elif status_val is not None:
         query += ' WHERE status = %s'
         params.append(status_val)
 
@@ -432,7 +443,7 @@ def list_companies():
     return jsonify([_serialize_company(r) for r in rows]), 200
 
 
-@app.route('/companies/<company_name>', methods=['GET'])
+@app.route('/companies/<path:company_name>', methods=['GET'])
 def get_company(company_name):
     db = get_db()
     with db.cursor() as cur:
