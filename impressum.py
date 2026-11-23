@@ -486,7 +486,7 @@ def process_company(
     if not impressum_url:
         return CompanyEnrichmentResult(
             status=CompanyStatus.NO_IMPRESSUM_LINK,
-            error_message="No Impressum or Imprint link found on homepage",
+            error_message=f"No Impressum or Imprint link found on homepage: {normalized}",
         )
 
     # Fetch impressum page

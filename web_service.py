@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import csv
 import io
 import os
@@ -21,7 +23,7 @@ UPLOAD_FOLDER = os.environ.get('UPLOAD_FOLDER', os.path.join(BASE_DIR, 'uploads'
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
-SCHEMA_SQL = '''
+SCHEMA_FALLBACK_SQL = '''
     CREATE TABLE IF NOT EXISTS videos (
         id SERIAL PRIMARY KEY,
         company_name TEXT NOT NULL UNIQUE,
@@ -61,6 +63,13 @@ SCHEMA_SQL = '''
     CREATE INDEX IF NOT EXISTS idx_companies_status ON companies(status);
     CREATE INDEX IF NOT EXISTS idx_companies_name ON companies(company_name);
 '''
+
+SCHEMA_FILE = os.path.join(BASE_DIR, 'schema.sql')
+if os.path.exists(SCHEMA_FILE):
+    with open(SCHEMA_FILE, 'r', encoding='utf-8') as _f:
+        SCHEMA_SQL = _f.read()
+else:
+    SCHEMA_SQL = SCHEMA_FALLBACK_SQL
 
 
 def _db_params():
