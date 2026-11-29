@@ -11,4 +11,7 @@ video_client.py
 input.csv
 requirements-client.txt
 .env
+checkout_screenshots/
+checkout_results.json
+.checkout_runtime/
 README.md

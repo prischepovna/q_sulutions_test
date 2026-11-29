@@ -1,0 +1,84 @@
+# Task 4. Скопируй весь файл и вставь в PowerShell.
+# По умолчанию используется Chrome. Для Edge поменяй 'chrome' на 'msedge'.
+# Чтобы видеть окно браузера, установи $showBrowser = $true.
+$browserChannel = 'chrome'
+$showBrowser = $false
+$urlsFile = '.\urls.txt'
+
+# 1. Открыть проект и подготовить Python 3.11 или новее.
+Set-Location -LiteralPath 'E:\Лабы резерв\Полины\staga' -ErrorAction Stop
+if (-not (Test-Path -LiteralPath '.\venv\Scripts\python.exe')) {
+    python -m venv venv
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось создать окружение Python.' }
+}
+$checkoutPython = '.\venv\Scripts\python.exe'
+& $checkoutPython --version
+& $checkoutPython -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"
+if ($LASTEXITCODE -ne 0) { throw 'Для проекта нужен Python версии 3.11 или новее.' }
+
+# 2. Установить зависимости агента и автотестов.
+& $checkoutPython -m pip install -r .\requirements.txt -r .\requirements-client.txt
+if ($LASTEXITCODE -ne 0) { throw 'Установка зависимостей не завершилась.' }
+
+# 3. Проверить наличие файла с ключом. Команда не читает и не выводит ключ.
+# На этом ПК .env уже настроен. Если на другом ПК его нет, выполни отдельно:
+# Copy-Item -LiteralPath '.env.example' -Destination '.env'
+# notepad.exe '.env'
+# Впиши свой DEEPSEEK_API_KEY в открытый файл и запусти команды заново.
+if (-not (Test-Path -LiteralPath '.env' -PathType Leaf) -and -not $env:DEEPSEEK_API_KEY) {
+    throw 'Добавь DEEPSEEK_API_KEY в локальный .env по шаблону .env.example.'
+}
+
+# 4. Запустить все сайты из ТЗ с реальным DeepSeek.
+# Для своего списка поменяй $urlsFile в начале файла. В списке один адрес на строку.
+Get-Content -LiteralPath $urlsFile -ErrorAction Stop
+$runStamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+$runFolder = Join-Path '.\checkout_screenshots' "manual-$runStamp"
+New-Item -ItemType Directory -Path $runFolder -Force | Out-Null
+$resultFile = Join-Path $runFolder 'results.json'
+$imageFolder = Join-Path $runFolder 'images'
+$browserArgs = @('--channel', $browserChannel)
+if (-not $showBrowser) { $browserArgs += '--headless' }
+
+& $checkoutPython .\magento_cart_agent.py --urls $urlsFile @browserArgs --max-steps 45 --timeout 180 --output $resultFile --screenshot-dir $imageFolder
+$agentExitCode = $LASTEXITCODE
+
+# 5. Вывести результат по каждому сайту и открыть папку прогона.
+if (Test-Path -LiteralPath $resultFile) {
+    Get-Content -LiteralPath $resultFile -Raw |
+        ConvertFrom-Json |
+        Format-Table url, platform, status, marker, error -AutoSize
+    Write-Host "JSON сохранён в $resultFile"
+    if (Test-Path -LiteralPath $imageFolder) {
+        Get-ChildItem -LiteralPath $imageFolder -Filter '*.png' |
+            Select-Object Name, FullName
+    }
+    Invoke-Item -LiteralPath $runFolder
+}
+else {
+    Write-Warning 'Агент не создал отчёт. Проверь сообщение над этой строкой.'
+}
+if ($agentExitCode -ne 0) {
+    Write-Warning "Код завершения агента $agentExitCode"
+}
+
+# 6. Запустить автотесты без чтения .env.
+$oldDotenvSetting = $env:PYTHON_DOTENV_DISABLED
+try {
+    $env:PYTHON_DOTENV_DISABLED = '1'
+    & $checkoutPython -m pytest -q -rs --basetemp ".\venv\test-manual-$runStamp"
+    $testExitCode = $LASTEXITCODE
+}
+finally {
+    $env:PYTHON_DOTENV_DISABLED = $oldDotenvSetting
+}
+if ($testExitCode -ne 0) { Write-Warning "Код завершения автотестов $testExitCode" }
+
+# Как читать результаты.
+# success           — корзина подтверждена, PNG пустой формы сохранён.
+# cart_verified     — корзина подтверждена, PNG формы не сохранён.
+# cart_unverified   — товар в корзине не подтверждён.
+# platform_mismatch — сайт работает на другой платформе.
+# blocked           — сайт остановил сценарий, причину смотри в marker.
+# error/http_error  — смотри подробности в error.
+# Видеотесты могут быть пропущены, если FFmpeg и FFprobe отсутствуют в PATH.

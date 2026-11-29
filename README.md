@@ -1,5 +1,58 @@
 # Company Data Service & Impressum Extraction with DeepSeek (Apache + mod_wsgi + PostgreSQL)
 
+## Task 4 · Store checkout agent
+
+Run from the project directory with Python 3.11+.
+
+```powershell
+python -m venv venv
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
+.\venv\Scripts\python.exe magento_cart_agent.py --urls urls.txt --channel chrome --headless --inspect-only
+```
+
+For an AI run, set `DEEPSEEK_API_KEY` in the project `.env` or the current process
+environment and omit `--inspect-only`. Task 4 reads only that key from the file.
+It uses `deepseek-flash` by default. Override it with `--model` or `MAGENTO_MODEL`,
+or select an alternative credentials file with `--env-file`.
+DeepSeek receives the tool descriptions, public page observations and cart counts.
+Screenshots and results are saved locally.
+
+```powershell
+.\venv\Scripts\python.exe magento_cart_agent.py --urls urls.txt --channel msedge --headless
+```
+
+Use installed Chrome or Edge with `--channel chrome` or `--channel msedge`.
+For Playwright-managed Chromium, run `python -m playwright install chromium` in the
+same environment and omit the channel. Each URL gets a temporary browser profile.
+The list accepts one URL or bare domain per line, with blank lines and `#` comments.
+
+Browser Use 1.0.6 attaches to the browser over loopback CDP. The DeepSeek agent
+only receives tools for inspecting and filtering visible controls, searching the
+catalog, clicking, selecting options, setting a product quantity, and verifying
+the Magento cart. The cart check waits briefly for delayed updates after an
+add-to-cart action. When Magento storage has no item but the cart page shows
+product rows, the script can verify those rows in the same browser profile and
+records `cart.source` as `visible_cart`. The workflow
+stops on active challenges and sends no checkout form data. A navigation failure
+reported as `ERR_HTTP2_PROTOCOL_ERROR` triggers one retry over HTTP/1.1.
+`--max-steps` and `--timeout` bound each agent run.
+If the agent stops with a verified cart, the script can use visible cart and
+checkout buttons to finish reaching the shipping form. On Magento stores with
+an exposed store base URL, it can also open the standard checkout route for
+that store after verifying the cart.
+Use `--stop-on-success` to stop after the first verified cart.
+
+The default results file is `checkout_results.json`. `success` means the script
+verified the cart and saved the empty shipping form under `checkout_screenshots/`.
+The checkout check recognizes separate address fields, address autocompletion,
+and postcode/house-number forms.
+`cart_verified` means the cart was verified but no shipping screenshot was saved.
+`platform_mismatch` records a known non-Magento shop. `blocked` includes the marker
+for an active challenge or other blocker. A Cloudflare cookie alone is recorded as
+a signal and the visit can continue. Use `--inspect-only` for a browser run without
+cart actions or model requests.
+The result also includes a local trace of browser actions and cart verification.
+
 Flask web service running in Docker Compose with PostgreSQL 16, Apache mod_wsgi, Camtasia-style video zoom post-processing, and DeepSeek-powered Impressum/Imprint legal entity extraction with token optimization.
 
 - **web** — Apache with mod_wsgi serving the Flask app, ffmpeg for zoom rendering, and enrichment modules (host port 8000 -> container port 80).

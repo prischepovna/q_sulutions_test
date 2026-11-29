@@ -6,3 +6,6 @@ video/
 uploads/
 videos.db*
 .env
+checkout_screenshots/
+checkout_results.json
+/.checkout_runtime/
