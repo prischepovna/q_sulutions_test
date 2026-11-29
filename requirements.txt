@@ -1,7 +1,5 @@
-flask>=3.0.0
-psycopg2-binary>=2.9.9
-mod_wsgi>=5.0.0
-beautifulsoup4>=4.12.0
-lxml>=5.0.0
-requests>=2.31.0
+-r requirements-server.txt
+-r requirements-client.txt
+browser-use==1.0.6
+playwright>=1.40.0
 python-dotenv>=1.0.0

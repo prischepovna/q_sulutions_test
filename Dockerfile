@@ -11,8 +11,8 @@ RUN sed -i 's|deb.debian.org|mirror.yandex.ru|g' /etc/apt/sources.list.d/*.sourc
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements-server.txt .
+RUN pip install --no-cache-dir -r requirements-server.txt
 
 # mod_wsgi собран под Python образа; module-config выдаёт нужный LoadModule
 RUN mod_wsgi-express module-config > /etc/apache2/mods-available/wsgi.load \
