@@ -14,6 +14,10 @@ WORKDIR /app
 COPY requirements-server.txt .
 RUN pip install --no-cache-dir -r requirements-server.txt
 
+# mod_wsgi собирается под Python образа и нужен только для Apache-деплоя,
+# поэтому не добавляется в общий requirements.txt для локального запуска Task 4.
+RUN pip install --no-cache-dir 'mod_wsgi>=5.0.0'
+
 # mod_wsgi собран под Python образа; module-config выдаёт нужный LoadModule
 RUN mod_wsgi-express module-config > /etc/apache2/mods-available/wsgi.load \
     && a2enmod wsgi

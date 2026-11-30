@@ -397,7 +397,8 @@ class Visit:
             self.steps.append({"action": action, "path": urlsplit(self.page.url).path, **details})
 
     async def inspect(self) -> None:
-        if not same_site(self.page.url, self.host):
+        page_url = self.page.url
+        if urlsplit(page_url).scheme in {"http", "https"} and not same_site(page_url, self.host):
             self.marker = "offsite_navigation"
             return
         title = await self.page.title()
@@ -440,11 +441,18 @@ class Visit:
                                 "items_count": lines, "source": "visible_cart"}
         return best
 
+    async def current_site_page(self) -> Page:
+        for tab in reversed(self.page.context.pages):
+            if same_cart_site(tab.url, self.url):
+                return tab
+        return self.page
+
     async def wait_for_cart(self, seconds: float = 8) -> dict:
         """Poll localStorage, then verify server-rendered cart rows in a separate tab."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0, seconds)
         while True:
+            self.page = await self.current_site_page()
             cart = await self.read_cart(self.page.context)
             if cart["in_cart"] or loop.time() >= deadline:
                 break
@@ -452,10 +460,12 @@ class Visit:
         if cart["in_cart"] or not self.cart_response_ok or self.marker:
             return cart
 
-        self.cart_response_ok = False
+        self.page = await self.current_site_page()
+        if not same_cart_site(self.page.url, self.url) or CART_PATH.search(urlsplit(self.page.url).path):
+            return cart
         self.note("read_cart_page")
         target = await self.magento_checkout_url()
-        cart_url = urljoin(target, "cart/") if target else urljoin(self.page.url, "checkout/cart/")
+        cart_url = urljoin(target, "cart/") if target else urljoin(self.url, "/checkout/cart/")
         if not same_cart_site(cart_url, self.url):
             return cart
         tab = await self.page.context.new_page()
@@ -477,7 +487,8 @@ class Visit:
     async def magento_checkout_url(self) -> str | None:
         if self.platform != "magento" or self.marker:
             return None
-        base = await self.page.evaluate("() => typeof window.BASE_URL === 'string' ? window.BASE_URL : null")
+        page = await self.current_site_page()
+        base = await page.evaluate("() => typeof window.BASE_URL === 'string' ? window.BASE_URL : null")
         if not base:
             return None
         parts = urlsplit(base)
@@ -505,7 +516,7 @@ class Visit:
     async def shipping_page(self, wait_ms: int = 0) -> Page | None:
         for tab in reversed(self.page.context.pages):
             path = urlsplit(tab.url).path
-            if same_site(tab.url, self.host) and CHECKOUT_PATH.search(path) and not CART_PATH.search(path):
+            if same_cart_site(tab.url, self.url) and CHECKOUT_PATH.search(path) and not CART_PATH.search(path):
                 try:
                     if await tab.evaluate(SHIPPING_FORM):
                         return tab
@@ -639,7 +650,7 @@ class Visit:
             else:
                 return {"error": "Use choose_variant for this control."}
             for tab in reversed(self.page.context.pages):
-                if tab not in previous_tabs and same_site(tab.url, self.host):
+                if tab not in previous_tabs and same_cart_site(tab.url, self.url):
                     self.page = tab
                     break
             await self.page.wait_for_load_state("domcontentloaded", timeout=5000)
@@ -903,7 +914,10 @@ async def run_url(playwright, url: str, number: int, args, model=None, *, http1_
                     except PlaywrightError:
                         subframe = False
                     web_url = urlsplit(request.url).scheme in {"http", "https"}
-                    if web_url and (subframe or same_site(request.url, visit.host)):
+                    if not web_url:
+                        await route.continue_()
+                        return
+                    if subframe or same_site(request.url, visit.host):
                         await route.continue_()
                     else:
                         if not subframe:
@@ -980,9 +994,8 @@ async def run_url(playwright, url: str, number: int, args, model=None, *, http1_
                         agent = None
                     stage = "verification"
                     # The Browser Use agent may have opened or closed tabs.
-                    # Refresh the page reference from our Playwright context.
-                    if browser_context.pages:
-                        visit.page = browser_context.pages[-1]
+                    # Refresh to the latest same-site tab, not an agent scratch tab.
+                    visit.page = await visit.current_site_page()
                     await visit.inspect()
                     if visit.platform == "unknown":
                         detected = platform_from_text(record["final_result"])

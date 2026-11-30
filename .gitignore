@@ -7,5 +7,7 @@ uploads/
 videos.db*
 .env
 checkout_screenshots/
-checkout_results.json
+*results*.json
+one_url.txt
+test_urls.txt
 /.checkout_runtime/

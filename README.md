@@ -10,11 +10,13 @@ python -m venv venv
 .\venv\Scripts\python.exe magento_cart_agent.py --urls urls.txt --channel chrome --headless --inspect-only
 ```
 
-For an AI run, set `DEEPSEEK_API_KEY` in the project `.env` or the current process
-environment and omit `--inspect-only`. Copy `.env.example` to `.env` and fill in
-the key. Task 4 reads only that key from the file. It uses `deepseek-flash` by default.
-Override it with `--model` or `MAGENTO_MODEL`, or select an alternative credentials
-file with `--env-file`.
+For an AI run, copy `.env.example` to `.env` and set `DEEPSEEK_API_KEY`, or set
+the variable in the process environment. `--env-file` selects a different file.
+Task 4 reads only provider keys and `MAGENTO_*` settings from `.env`; unrelated
+`.env` assignments are not loaded into the process. It uses the model string
+`deepseek:deepseek-flash` by default. Override the model with `--model` or
+`MAGENTO_MODEL`. The explicit `--api-key` / `MAGENTO_API_KEY` value is bound to
+the selected provider before Browser-Use resolves the model.
 DeepSeek receives the tool descriptions, public page observations and cart counts.
 Screenshots and results are saved locally.
 
@@ -29,43 +31,63 @@ unless you pass `--profile-dir` to reuse a persistent profile.
 
 Additional CLI options supported by the agent:
 - `--llm auto|deepseek|openai|anthropic|google` (default: `auto`, env: `MAGENTO_LLM`)
-- `--model <name>` (env: `MAGENTO_MODEL`; default `deepseek-flash`)
+- `--model <name>` (env: `MAGENTO_MODEL`; defaults per provider)
 - `--api-key <key>` (env: `MAGENTO_API_KEY`; falls back to provider-specific env vars)
 - `--proxy http://user:pass@host:port` (env: `MAGENTO_PROXY`)
 - `--user-agent <ua>` (env: `MAGENTO_USER_AGENT`)
 - `--cookies cookies.json` — preload cookies from a JSON file
 - `--stealth-js stealth.js` — inject a custom stealth/init script
 - `--profile-dir <dir>` — reuse a persistent browser profile
+- `--cdp-port <port>` — reject a port already in use instead of attaching blindly
 - `--max-steps`, `--timeout`, `--stop-on-success`, `--screenshot-dir`, `--output`
+
 The list accepts one URL or bare domain per line, with blank lines and `#` comments.
+Bare domains are normalized to `https://`.
 
 Browser Use 1.0.6 attaches to the browser over loopback CDP via
 `browser_use.Agent(task=..., llm='deepseek:deepseek-flash', browser=Browser(cdp_url=...),
-tools=tools)`. The only custom tool is `verify_magento_cart`: it reconnects to the
-shared browser over CDP, scopes the read to the current host, and returns
-`in_cart`, `summary_count`, `items_count`, `subtotal` and `skus`. The script
-independently re-reads the cart after the agent run as ground truth. When Magento
-storage has no item but the cart page shows product rows, the script can verify
-those rows in the same browser profile and records `cart.source` as
-`visible_cart`. The workflow stops on active challenges and sends no checkout
-form data. A navigation failure reported as `ERR_HTTP2_PROTOCOL_ERROR` triggers
-one retry over HTTP/1.1. `--max-steps` and `--timeout` bound each agent run.
-If the agent stops with a verified cart, the script can use visible cart and
-checkout buttons to finish reaching the shipping form. On Magento stores with
-an exposed store base URL, it can also open the standard checkout route for
-that store after verifying the cart.
-Use `--stop-on-success` to stop after the first verified cart.
+tools=tools)`. Custom tools are:
+`inspect_store`, `search_catalog`, `click_control`, `choose_variant`,
+`set_product_quantity`, `report_platform`, `verify_magento_cart` and
+`open_verified_checkout`.
 
-The default results file is `checkout_results.json`. `success` means the script
-verified the cart and saved the empty shipping form under `checkout_screenshots/`.
-The checkout check recognizes separate address fields, address autocompletion,
-and postcode/house-number forms.
-`cart_verified` means the cart was verified but no shipping screenshot was saved.
-`platform_mismatch` records a known non-Magento shop. `blocked` includes the marker
-for an active challenge or other blocker. A Cloudflare cookie alone is recorded as
-a signal and the visit can continue. Use `--inspect-only` for a browser run without
-cart actions or model requests.
-The result also includes a local trace of browser actions and cart verification.
+The required `verify_magento_cart` tool has no injected page handle. It reconnects to
+the shared browser over CDP, scans all tabs whose scheme, effective port and host match
+the current URL, and prefers a non-empty `mage-cache-storage` result. Its normalized
+output includes `in_cart`, `summary_count`, `items_count`, `subtotal`, `skus`,
+`added_since_start` and the baseline count. Item objects without a SKU/quantity or with
+zero quantity are not counted as cart items.
+
+The script records the cart before the agent starts and independently re-reads it after
+the agent run. `success` requires that localStorage became non-empty or that a
+server-rendered cart page with product rows was found, and that the cart count or SKU
+changed from the baseline. It also verifies that the shipping form is visible and that
+its editable address/contact fields are blank before taking the screenshot.
+The workflow does not fill checkout fields, submit an order, pay, log in, or interact
+with a CAPTCHA. Browser-Use is restricted to the current site through
+`Browser(allowed_domains=...)`; the prompt and custom-action filters additionally avoid
+final purchase controls. A navigation failure reported as `ERR_HTTP2_PROTOCOL_ERROR`
+triggers one retry over HTTP/1.1.
+
+The default results file is `checkout_results.json`. Important statuses are:
+- `success` — a new cart item was verified and a blank shipping-form PNG was saved.
+- `cart_verified` — cart was verified, but shipping form/screenshot did not succeed.
+- `cart_unchanged` — the baseline cart already had items and no new item appeared.
+- `cart_unverified` — no new item could be independently verified.
+- `checkout_not_empty` — shipping form was found but contains prefilled editable fields.
+- `platform_mismatch` — Shopify, WooCommerce, Shopware, JTL or another known platform.
+- `blocked` — Cloudflare challenge, CAPTCHA, login wall, or off-site navigation.
+- `http_error`, `inspected`, or `error` — page/transport/CLI diagnostic outcome.
+
+A Cloudflare JavaScript challenge, CAPTCHA, HTTP 403 with a Cloudflare server header,
+and `__cf_bm` / `cf_clearance` cookies are recorded as blocked. The result also
+includes a local trace of browser actions and cart verification. Use `--inspect-only`
+for a browser run without cart actions or model requests.
+
+The process exit code is `0` only when no URL ended in a failure status. Successful
+platform classification or Cloudflare blocking does not by itself make the exit code
+non-zero; `success`, `cart_unverified`, `cart_unchanged`, `checkout_not_empty`,
+`cart_verified`, `http_error`, and `error` are treated as failures.
 
 Flask web service running in Docker Compose with PostgreSQL 16, Apache mod_wsgi, Camtasia-style video zoom post-processing, and DeepSeek-powered Impressum/Imprint legal entity extraction with token optimization.
 
@@ -117,16 +139,22 @@ German Impressum pages often contain large amounts of boilerplate (navigation me
 Dockerfile              Apache + mod_wsgi + Flask + ffmpeg image
 docker-compose.yml      Docker Compose services (web, db), volumes, healthchecks
 schema.sql              PostgreSQL schema for companies and videos tables
-companies.csv           Sample CSV file with company websites (nutrimmun GmbH, Barolo & Champagne, etc.)
+companies.csv           Sample CSV file with company websites
+input.csv               Sample CSV input
 web_service.py          Flask app with CSV upload, company queries, and video endpoints
-impressum.py            Impressum link discovery, HTML cleanup, sandwich token optimization, DeepSeek client
-enrich_companies.py     CLI runner to process and enrich pending companies from PostgreSQL
+impressum.py            Impressum link discovery, HTML cleanup, token optimization, DeepSeek client
+enrich_companies.py     CLI runner to enrich pending companies from PostgreSQL
+magento_cart_agent.py   Task 4 Browser-Use + Playwright/CDP Magento checkout agent
+urls.txt                Task 4 sample URL input
+checkout_results.json   Local Task 4 run results (gitignored)
+checkout_screenshots/   Local Task 4 screenshots (gitignored)
 apply_zoom.py           Camtasia-style zoom post-processing via ffmpeg zoompan
 video_client.py         Client helper for video upload and processing
 capture_video.py        Recording runner reading CSV and uploading videos
-requirements.txt        Server dependencies (Flask, mod_wsgi, psycopg2, beautifulsoup4, requests, python-dotenv)
-requirements-client.txt Client dependencies (requests, playwright, pytest, beautifulsoup4)
-tests/                  Pytest suite (100+ tests: impressum, web service, enrich CLI, zoom)
+requirements.txt        Local dependencies: Task 4 + Flask service + tests
+requirements-server.txt Server dependencies (Flask, psycopg2, BeautifulSoup, requests, python-dotenv)
+requirements-client.txt Client/test dependencies (requests, playwright, pytest, BeautifulSoup)
+tests/                  Pytest suite (Task 1-4, impressum, web service, zoom, integration agents)
 ```
 
 ---
@@ -138,12 +166,16 @@ Create `.env` based on `.env.example`:
 cp .env.example .env
 ```
 
-Set your DeepSeek API key:
+Set your DeepSeek API key and any optional Task 4 settings:
 ```env
+DEEPSEEK_API_KEY=sk-your-deepseek-api-key-here
+MAGENTO_MODEL=deepseek-flash
+# MAGENTO_PROXY=http://user:pass@host:port
+# MAGENTO_USER_AGENT=Mozilla/5.0 ...
+
 DB_NAME=videos
 DB_USER=video_user
 DB_PASSWORD=video_pass
-DEEPSEEK_API_KEY=sk-your-deepseek-api-key-here
 DEEPSEEK_MODEL=deepseek-chat
 ```
 
@@ -230,11 +262,18 @@ python -m pytest
 ```
 Output:
 ```
-tests/test_enrich_companies.py ......... [  8%]
-tests/test_ffmpeg_integration.py sssss   [ 13%]
-tests/test_impressum.py ................ [ 42%]
-tests/test_sidecar.py ............       [ 54%]
-tests/test_web_service.py .............. [ 69%]
+tests/test_enrich_companies.py ......... [  7%]
+tests/test_ffmpeg_integration.py sssss   [ 11%]
+tests/test_impressum.py ................ [ 24%]
+tests/test_magento_cart_agent.py ................ [ 38%]
+tests/test_sidecar.py ............       [ 48%]
+tests/test_web_service.py .............. [ 59%]
 tests/test_zoom_calc.py ................ [100%]
-====================== 102 passed, 5 skipped ======================
+===================== 120 passed, 5 skipped in 2:28 ======================
+```
+
+Run only Task 4 (the browser integration tests require installed Chrome):
+
+```powershell
+.\venv\Scripts\python.exe -m pytest -q tests\test_magento_cart_agent.py
 ```

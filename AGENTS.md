@@ -10,16 +10,19 @@ The project is a backend system designed for:
 1. **Impressum / Imprint Data Extraction**: Extracting and enriching structured legal entity details from German/European company websites using DeepSeek LLM (`deepseek-chat`).
 2. **Video Zoom & Pan Processing**: Applying Camtasia-style smooth zoom/pan post-processing to screen recordings via `ffmpeg`.
 3. **Company & Media Management**: Providing a Flask-based REST/web service deployed with Apache + `mod_wsgi` backed by PostgreSQL 16.
+4. **AI Browser Checkout Capture**: Driving independent Magento shop URLs with Playwright, Browser-Use 1.0.6, and DeepSeek to add a new cart item and screenshot an empty shipping form.
 
 ### Repository Layout
 - `web_service.py` — Flask application providing REST APIs and UI for CSV uploads, company querying, and video management.
 - `impressum.py` — HTML parser, anchor-based token optimization ("Sandwich Cutting"), and DeepSeek Chat API client (JSON mode).
 - `enrich_companies.py` — CLI worker for batch-enriching companies stored in PostgreSQL.
+- `magento_cart_agent.py` — Task 4 Playwright/CDP + Browser-Use agent for Magento cart and checkout capture.
+- `urls.txt` — sample Task 4 URL input; blank lines and `#` comments are ignored.
 - `apply_zoom.py` & `qscript.py` — `ffmpeg zoompan` calculation and execution engine.
 - `capture_video.py` & `video_client.py` — Browser automation/screen recording and upload utilities.
 - `schema.sql` — PostgreSQL DDL defining `companies` and `videos` tables with relevant indexes.
 - `Dockerfile` & `docker-compose.yml` — Containerization setup (Apache 2.4, mod_wsgi, Python 3, PostgreSQL 16, ffmpeg).
-- `tests/` — Pytest test suite covering enrichers, web service, sidecar parsing, and zoom calculations.
+- `tests/` — Pytest suite covering enrichers, web service, sidecar parsing, zoom, and the Task 4 browser agent.
 
 ---
 
@@ -44,11 +47,21 @@ The project is a backend system designed for:
   - `4`: ERROR (network, HTTP, or LLM failure)
   - `5`: NO_WEBSITE (empty URL)
 
-### B. Video Zoom Post-processing (`apply_zoom.py`)
+### B. AI Browser Checkout Agent (`magento_cart_agent.py`)
+- Launches one persistent Playwright Chromium context per URL and exposes it through loopback CDP.
+- Attaches Browser-Use 1.0.6 with `Browser(cdp_url=..., keep_alive=True)`, custom `Tools()` actions, and `deepseek:<model>` routing through the DeepSeek provider.
+- Reads `mage-cache-storage` over an independent CDP connection, scoped to the current URL's scheme, effective port and host.
+- Records the baseline cart, polls delayed AJAX updates, and verifies that a new item was added before reporting success.
+- Falls back to server-rendered Magento cart rows when localStorage is unavailable.
+- Detects Cloudflare/CAPTCHA/login/off-site blockers and common non-Magento platforms.
+- Requires a visible, blank shipping form before screenshotting it to `checkout_screenshots/`.
+- Writes incremental JSON results and uses a non-zero exit code for partial/full failures.
+
+### C. Video Zoom Post-processing (`apply_zoom.py`)
 - Takes video recordings and optional sidecar metadata (JSON specifying zoom coordinates and keyframe timing).
 - Dynamically generates `ffmpeg -filter_complex zoompan` filters to smoothly zoom into active UI areas and pan across the frame.
 
-### C. Database Model (`schema.sql`)
+### D. Database Model (`schema.sql`)
 - **`companies`**: Stores base company information, extraction status, scraped legal fields, address components, and `raw_json` payload.
 - **`videos`**: Stores company name associations, raw video paths, processed video output URLs, and sidecar paths.
 
@@ -61,10 +74,25 @@ The project is a backend system designed for:
 - **Environment Variables** (`.env`):
   - `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`
   - `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL` (default: `deepseek-chat`)
+  - Task 4: `MAGENTO_LLM`, `MAGENTO_MODEL`, `MAGENTO_API_KEY`, `MAGENTO_PROXY`, `MAGENTO_USER_AGENT`
   - `UPLOAD_DIR`, `MEDIA_DIR`
 - **Running Tests**:
   - Use `pytest` to execute tests: `python -m pytest` or `pytest tests/`.
+  - Run Task 4 separately with `python -m pytest tests/test_magento_cart_agent.py`; browser integration tests require installed Chrome.
   - Tests do not require live external API calls when using mocks (see `tests/test_impressum.py` and `tests/test_enrich_companies.py`).
+  - `tests/test_magento_cart_agent.py` includes a `FunctionModel` end-to-end checkout/screenshot test with a local HTTP shop.
+
+### CLI Magento Checkout Agent Usage
+```bash
+# Safe local/browser smoke test without a DeepSeek key
+python magento_cart_agent.py --urls urls.txt --channel chrome --headless --inspect-only
+
+# Real agent run (requires DEEPSEEK_API_KEY and may add cart items)
+python magento_cart_agent.py --urls urls.txt --channel chrome --headless
+
+# Stop after the first independently verified new cart item
+python magento_cart_agent.py --urls urls.txt --channel chrome --headless --stop-on-success
+```
 
 ### CLI Enrichment Runner Usage
 ```bash
