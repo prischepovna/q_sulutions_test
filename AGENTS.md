@@ -17,6 +17,9 @@ The project is a backend system designed for:
 - `impressum.py` — HTML parser, anchor-based token optimization ("Sandwich Cutting"), and DeepSeek Chat API client (JSON mode).
 - `enrich_companies.py` — CLI worker for batch-enriching companies stored in PostgreSQL.
 - `magento_cart_agent.py` — Task 4 Playwright/CDP + Browser-Use agent for Magento cart and checkout capture.
+- `capture_address_video.py` — Task 5 CLI: persistent headed Chromium + QWFV extension, screencast of the checkout address entry, upload + DB update.
+- `address_entry.py` — Task 5 deterministic address-entry scenario and QWFV suggestion-list detector (unit-tested separately).
+- `extensions/qwfv-integration-chrome-extension-1.0.0/` — Task 5 Chrome extension (content-script-only; no service worker).
 - `urls.txt` — sample Task 4 URL input; blank lines and `#` comments are ignored.
 - `apply_zoom.py` & `qscript.py` — `ffmpeg zoompan` calculation and execution engine.
 - `capture_video.py` & `video_client.py` — Browser automation/screen recording and upload utilities.
@@ -83,6 +86,7 @@ The project is a backend system designed for:
   - `tests/test_magento_cart_agent.py` includes a `FunctionModel` end-to-end checkout/screenshot test with a local HTTP shop.
 
 ### CLI Magento Checkout Agent Usage
+
 ```bash
 # Safe local/browser smoke test without a DeepSeek key
 python magento_cart_agent.py --urls urls.txt --channel chrome --headless --inspect-only
@@ -92,6 +96,17 @@ python magento_cart_agent.py --urls urls.txt --channel chrome --headless
 
 # Stop after the first independently verified new cart item
 python magento_cart_agent.py --urls urls.txt --channel chrome --headless --stop-on-success
+```
+
+### Task 5 Address-Video Runner Usage
+```bash
+# Single company, one recording (headed bundled Chromium + QWFV extension)
+python capture_address_video.py --company "nutrimmun GmbH"
+
+# Batch until the first successful video, custom output JSON
+python capture_address_video.py --stop-on-first --output address_video_results.json
+
+# Exit codes: 0 all ok, 1 partial, 2 all failed / DB unreachable
 ```
 
 ### CLI Enrichment Runner Usage

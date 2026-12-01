@@ -11,3 +11,7 @@ checkout_screenshots/
 one_url.txt
 test_urls.txt
 /.checkout_runtime/
+address_videos/
+.chrome-profile/
+extensions/qwfv-integration-chrome-extension-1.0.0.zip
+extensions/*.zip

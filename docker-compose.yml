@@ -5,6 +5,7 @@ services:
     build: .
     ports:
       - "8000:80"            # host 8000 -> Apache 80 inside the container
+      - "8010:80"            # extra host port: 8000 on loopback is taken by another dev server
     volumes:
       - uploads:/app/uploads
     environment:
@@ -22,6 +23,8 @@ services:
 
   db:
     image: postgres:16
+    ports:
+      - "5435:5432"       # host CLI tools (Task 5 recorder) reach the DB here
     environment:
       POSTGRES_DB: ${DB_NAME:-videos}
       POSTGRES_USER: ${DB_USER:-video_user}

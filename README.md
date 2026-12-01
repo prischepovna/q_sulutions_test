@@ -98,6 +98,80 @@ Data survives restarts thanks to named volumes: `db_data` (PostgreSQL) and `uplo
 
 ---
 
+## Task 5 · QWFV address-entry screen recordings (`capture_address_video.py`)
+
+Records the postal-address entry on each company's Magento checkout while the
+**QWFV address-autofill Chrome extension** does its autofill/autocomplete work.
+The screencast starts exactly when the address form becomes visible and shows
+the mouse cursor and click highlighting (Playwright ≥ 1.63 Screencast API).
+
+### 1. Install the extension
+
+```powershell
+Invoke-WebRequest https://download.qaddress.com/test/qwfv-integration-chrome-extension-1.0.0.zip -OutFile ext.zip
+Expand-Archive ext.zip -DestinationPath extensions\qwfv-integration-chrome-extension-1.0.0
+# the folder must contain manifest.json
+```
+
+### 2. Run with a Chrome profile
+
+Extensions only load in a **headed persistent context** of the **bundled
+Chromium** — `browser.new_context()` never loads them and Chrome/Edge removed
+`--load-extension`, so do **not** pass `--channel chrome`. The `user_data_dir`
+below *is* the Chrome profile:
+
+```powershell
+venv\Scripts\python.exe -m playwright install chromium
+venv\Scripts\python.exe capture_address_video.py --limit 1 --company "nutrimmun GmbH"
+venv\Scripts\python.exe capture_address_video.py --stop-on-first --output address_video_results.json
+```
+
+The tool verifies the extension loaded (the qWFV build ships content scripts
+only, so the id is read from an injected `chrome-extension://` resource and
+from the `.q-autocomplete-container` DOM, not from a service worker), reuses
+the Task 3 Impressum extraction for incomplete addresses (missing rows are
+marked `status=3` and skipped), walks cart → checkout like Task 4, then runs
+the deterministic scenario from `address_entry.py`: country = Deutschland,
+postcode entry + async city-autofill poll, city/street typed letter-by-letter
+with a 500–700 ms pause per letter and selected with a real mouse click from
+the suggestion list, house number appended after the street separated by a
+blank (or into a separate house-number field). The order is never submitted.
+
+### 3. CLI / environment
+
+`--company`, `--limit`, `--extension-dir` (`QWFV_EXTENSION_DIR`),
+`--profile-dir` (`QWFV_PROFILE_DIR`), `--server` (`QWFV_SERVER`, default
+`http://localhost:8010` — host port 8000 on loopback may be taken by another
+dev server), `--video-dir` (`QWFV_VIDEO_DIR`), `--width`/`--height`,
+`--stop-on-first`, `--reset-profile`, `--env-file`, `--output`
+(`QWFV_OUTPUT`), `--model`. `DB_*` and `DEEPSEEK_API_KEY` come from `.env`
+(never hard-coded). Note: the compose file maps the database to host port
+`5435` so the host CLI can reach it.
+
+### 4. Results
+
+Each row is written to the results JSON as soon as the company finishes:
+`company_name`, `status` (`ok` / `failed` / `skipped_address` /
+`upload_failed`), `video_path`, `video_url` (videos table upserted via the
+Task 1 `POST /upload`), `address_source` (`DB` vs `Impressum`), `country`,
+`city_autofilled`, `city_selected_from_suggestions`, `street_suggested`,
+`house_no_mode`, `error`. Exit code: `0` all recorded, `1` partial, `2` every
+company failed (or DB unreachable).
+
+### 5. Pitfalls honored
+
+- One capture at a time: `screencast.start()` and `record_video_dir` must not
+  be combined (only the Screencast API is used).
+- The suggestion DOM is a configurable constant (`SUGGESTION_ITEM`) with
+  `[role=option]` / `[role=listbox] li` fallbacks; matching is exact
+  trimmed/case-insensitive text.
+- Autofill is async: the city input is polled for up to 3 s after the postcode.
+- Idempotent: companies with a `videos.video_url` are skipped, non-empty
+  address columns are never overwritten (`COALESCE(NULLIF(col, ''), %s)`),
+  all SQL uses `%s` placeholders.
+
+---
+
 ## Task 3 Features: Impressum & Imprint Extraction with DeepSeek
 
 ### 1. Token Optimization ("Sandwich Cutting")
@@ -151,6 +225,10 @@ checkout_screenshots/   Local Task 4 screenshots (gitignored)
 apply_zoom.py           Camtasia-style zoom post-processing via ffmpeg zoompan
 video_client.py         Client helper for video upload and processing
 capture_video.py        Recording runner reading CSV and uploading videos
+capture_address_video.py Task 5 CLI: QWFV checkout address-entry recordings
+address_entry.py        Task 5 deterministic address-entry scenario + suggestion detector
+extensions/qwfv-integration-chrome-extension-1.0.0/  Task 5 Chrome extension (gitignored zip)
+address_videos/         Task 5 screencasts (gitignored)
 requirements.txt        Local dependencies: Task 4 + Flask service + tests
 requirements-server.txt Server dependencies (Flask, psycopg2, BeautifulSoup, requests, python-dotenv)
 requirements-client.txt Client/test dependencies (requests, playwright, pytest, BeautifulSoup)

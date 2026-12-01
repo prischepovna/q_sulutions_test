@@ -1,5 +1,5 @@
 -r requirements-server.txt
 -r requirements-client.txt
 browser-use==1.0.6
-playwright>=1.40.0
+playwright>=1.63.0
 python-dotenv>=1.0.0

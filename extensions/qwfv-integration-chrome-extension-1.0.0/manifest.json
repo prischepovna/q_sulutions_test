@@ -1,0 +1,29 @@
+{
+    "description": "Autocomplete and autofill form",
+    "version": "1.0",
+    "manifest_version": 3,
+    "name": "qWFV",
+    "content_scripts": [
+        {
+            "matches": [
+                "<all_urls>"
+            ],
+            "js": [
+                "content.bundle.js"
+            ],
+            "all_frames": true
+        }
+    ],
+    "web_accessible_resources": [
+        {
+            "resources": [
+                "css/qAutocomplete.css",
+                "css/qDialog.css",
+                "css/qMobile.css"
+            ],
+            "matches": [
+                "<all_urls>"
+            ]
+        }
+    ]
+}
