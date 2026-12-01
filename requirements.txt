@@ -1,5 +1,4 @@
 -r requirements-server.txt
 -r requirements-client.txt
-browser-use==1.0.6
-playwright>=1.63.0
+browser-use==1.0.6; python_version >= "3.11"
 python-dotenv>=1.0.0

@@ -140,7 +140,7 @@ def test_ensure_address_no_website_skipped(monkeypatch):
     assert address is None
     query, params = cur.executed[-1]
     assert "status = %s" in query
-    assert int(cav.CompanyStatus.NO_WEBSITE) in params
+    assert int(cav.CompanyStatus.ADDRESS_INCOMPLETE) in params
 
 
 # ------------------------------------------------------------- blockers

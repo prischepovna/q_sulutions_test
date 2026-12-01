@@ -14,7 +14,7 @@ one_url.txt
 test_urls.txt
 /.checkout_runtime/
 address_videos/*
-!address_videos/nutrimmun_GmbH_1796082016.webm
+!address_videos/nutrimmun_GmbH_sample.webm
 .chrome-profile/
 extensions/qwfv-integration-chrome-extension-1.0.0.zip
 extensions/*.zip

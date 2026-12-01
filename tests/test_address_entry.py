@@ -75,12 +75,16 @@ def fake_checkout_page():
         port = srv.server_address[1]
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
-        with pytest_import.sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
-            page.goto(f"http://127.0.0.1:{port}/checkout")
-            yield page
-            browser.close()
+        try:
+            with pytest_import.sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                page = browser.new_page()
+                page.goto(f"http://127.0.0.1:{port}/checkout")
+                yield page
+                browser.close()
+        finally:
+            srv.shutdown()
+            thread.join()
 
 
 def test_wait_for_address_form_detects_fields(fake_checkout_page):
@@ -220,6 +224,21 @@ def test_verify_address_values_flags_wrong_values(fake_checkout_page):
     assert any("city" in p for p in problems)
     assert any("street" in p for p in problems)
     assert any("house number" in p for p in problems)
+
+
+def test_verify_address_values_rejects_partial_matches(fake_checkout_page):
+    page = fake_checkout_page
+    fields = find_address_fields(page)
+    page.fill("#postcode", "15711")
+    page.fill("#city", "Koenigs")
+    page.fill("#street_1", "Nebenbahnhofstrasse 12")
+    problems = verify_address_values(page, fields, ADDRESS)
+    assert any("city mismatch" in problem for problem in problems)
+    assert any("street mismatch" in problem for problem in problems)
+
+    page.fill("#street_1", "Bahnhofstrasse 12 Hinterhaus")
+    problems = verify_address_values(page, fields, ADDRESS)
+    assert any("house number" in problem for problem in problems)
 
 
 def test_set_country_visible_even_when_already_selected(fake_checkout_page):

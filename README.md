@@ -103,15 +103,14 @@ Data survives restarts thanks to named volumes: `db_data` (PostgreSQL) and `uplo
 Records the postal-address entry on each company's Magento checkout while the
 **QWFV address-autofill Chrome extension** does its autofill/autocomplete work.
 The screencast starts exactly when the address form becomes visible and shows
-the mouse cursor and click highlighting (Playwright ≥ 1.63 Screencast API).
+the mouse cursor and click highlighting.
 
 ### 1. Install the extension
 
-```powershell
-Invoke-WebRequest https://download.qaddress.com/test/qwfv-integration-chrome-extension-1.0.0.zip -OutFile ext.zip
-Expand-Archive ext.zip -DestinationPath extensions\qwfv-integration-chrome-extension-1.0.0
-# the folder must contain manifest.json
-```
+The checkout loads QWFV from
+`extensions/qwfv-integration-chrome-extension-1.0.0/`. Keep the unpacked
+directory together with its `manifest.json`. Use `--extension-dir` to point
+to another unpacked QWFV build.
 
 ### 2. Run with a Chrome profile
 
@@ -121,23 +120,20 @@ Chromium** — `browser.new_context()` never loads them and Chrome/Edge removed
 below *is* the Chrome profile:
 
 ```powershell
+venv\Scripts\python.exe -m pip install -r requirements.txt
 venv\Scripts\python.exe -m playwright install chromium
 venv\Scripts\python.exe capture_address_video.py --limit 1 --company "nutrimmun GmbH"
 venv\Scripts\python.exe capture_address_video.py --stop-on-first --output address_video_results.json
 ```
 
-The tool verifies the extension loaded (the qWFV build ships content scripts
-only, so the id is read from an injected `chrome-extension://` resource and
-from the `.q-autocomplete-container` DOM, not from a service worker), reuses
-the Task 3 Impressum extraction for incomplete addresses (missing rows are
-marked `status=3` and skipped), walks cart → checkout like Task 4, then runs
-the deterministic scenario from `address_entry.py`: country = Deutschland
-(re-selected with a visible click inside the recording, even when the priming
-reload already set it — Task 5 §6 step 1 must be part of the captured video),
-postcode entry + async city-autofill poll, city/street typed letter-by-letter
-with a 500–700 ms pause per letter and selected with a real mouse click from
-the suggestion list, house number appended after the street separated by a
-blank (or into a separate house-number field). The order is never submitted.
+The tool verifies and logs the QWFV service worker before opening checkout.
+It reuses the Task 3 Impressum extraction for incomplete addresses (rows
+whose address remains incomplete are marked `status=3` and skipped).
+The recording starts at the visible shipping form. It captures the selection
+of Deutschland, postcode entry and the city-autofill check. The tool types
+the street and, when needed, the city with a 500–700 ms pause per letter,
+then clicks the matching suggestions. It appends the house number after a
+space or types it into a separate field. The order is never submitted.
 
 ### 3. CLI / environment
 
@@ -151,6 +147,9 @@ dev server), `--video-dir` (`QWFV_VIDEO_DIR`), `--width`/`--height`,
 `5435` so the host CLI can reach it.
 
 ### 4. Results
+
+The repository includes a [sample checkout recording](address_videos/nutrimmun_GmbH_sample.webm)
+and its [results JSON](address_video_results.json).
 
 Each row is written to the results JSON as soon as the company finishes:
 `company_name`, `status` (`ok` / `failed` / `skipped_address` /

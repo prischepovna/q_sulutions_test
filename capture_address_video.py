@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from inspect import signature
 import json
 import os
 import re
@@ -35,12 +36,12 @@ from psycopg2.extras import RealDictCursor
 
 from impressum import CompanyStatus, process_company
 from video_client import UploadVideo
+from qscript import INJECT_EFFECTS_JS
 from address_entry import (
     SUGGESTION_CONTAINER,
     ScenarioResult,
     find_address_fields,
     run_address_entry,
-    set_country,
     wait_for_address_form,
 )
 
@@ -198,8 +199,8 @@ def ensure_postal_address(
     source = "DB"
 
     if not all(address.values()):
-        if not company.get("web"):
-            mark_company(conn, company["id"], status=int(CompanyStatus.NO_WEBSITE))
+        if not (company.get("web") or "").strip():
+            mark_company(conn, company["id"], status=int(CompanyStatus.ADDRESS_INCOMPLETE))
             log("no website and incomplete address -> skipped")
             return None, "DB"
         log("address incomplete, running Impressum extraction (Task 3)...")
@@ -272,9 +273,28 @@ def launch_context(p, extension_dir: Path, profile_dir: Path, width: int, height
             f"Extension manifest not found in {extension_dir}. Unzip "
             "qwfv-integration-chrome-extension-1.0.0.zip there first."
         )
+    manifest = json.loads((extension_dir / "manifest.json").read_text(encoding="utf-8-sig"))
+    extension_dir = extension_dir.resolve()
+    profile_dir = profile_dir.resolve()
+    worker_script = manifest.get("background", {}).get("service_worker")
+    prepared_dir = profile_dir / "qwfv-unpacked"
+    if not worker_script and prepared_dir.is_relative_to(extension_dir):
+        raise SystemExit("The Chromium profile must be outside the unpacked QWFV extension.")
+    if fresh_profile and extension_dir.is_relative_to(profile_dir):
+        raise SystemExit("Cannot reset a Chromium profile that contains the QWFV extension.")
     if fresh_profile and profile_dir.exists():
         shutil.rmtree(profile_dir, ignore_errors=True)
     profile_dir.mkdir(parents=True, exist_ok=True)
+    if not worker_script:
+        # Keep the original archive intact and give the prepared extension a
+        # stable path (and Chromium extension ID) for this persistent profile.
+        bundled_worker = Path(__file__).resolve().parent / DEFAULT_EXTENSION_DIR / "background.js"
+        shutil.copytree(extension_dir, prepared_dir, dirs_exist_ok=True)
+        worker_script = "qwfv-background.js"
+        shutil.copyfile(bundled_worker, prepared_dir / worker_script)
+        manifest["background"] = {"service_worker": worker_script}
+        (prepared_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        extension_dir = prepared_dir
     context = p.chromium.launch_persistent_context(
         str(profile_dir),
         headless=False,
@@ -284,15 +304,26 @@ def launch_context(p, extension_dir: Path, profile_dir: Path, width: int, height
         ],
         viewport={"width": width, "height": height},
     )
-    workers = [w.url for w in context.service_workers]
-    if workers:
-        ids = {u.split("/")[2] for u in workers if u.startswith("chrome-extension://")}
-        print(f"[*] extension service worker(s): {sorted(ids)}", flush=True)
-    else:
-        # qWFV 1.0.0 ships content scripts only - no service worker exists,
-        # so loading is proven later by the .q-autocomplete-container DOM.
-        print("[*] no service worker (content-script-only extension); "
-              "will verify via injected DOM", flush=True)
+    try:
+        def is_extension_worker(worker):
+            url = urlsplit(worker.url)
+            return url.scheme == "chrome-extension" and url.path == f"/{worker_script}"
+
+        worker = next((w for w in context.service_workers if is_extension_worker(w)), None)
+        if worker is None:
+            worker = context.wait_for_event(
+                "serviceworker", predicate=is_extension_worker, timeout=10000
+            )
+        info = worker.evaluate("""() => typeof qwfvHealth === 'function'
+            ? qwfvHealth()
+            : { id: chrome.runtime.id, ...chrome.runtime.getManifest() }""")
+        if (info["name"] != manifest["name"] or info["version"] != manifest["version"]
+                or info["id"] != urlsplit(worker.url).netloc):
+            raise ValueError(f"unexpected extension worker: {worker.url}")
+        print(f"[*] QWFV extension service worker: {info['id']}", flush=True)
+    except Exception as exc:
+        context.close()
+        raise SystemExit(f"Could not verify QWFV extension: {exc}") from exc
     return context
 
 
@@ -539,18 +570,6 @@ def record_company(
             error = "checkout address form never became visible"
             return scenario, error
 
-        # qWFV only accepts a country that was already selected when it
-        # bound to the form: prime the selection, reload, re-wait, then
-        # record the full scenario on a live extension.
-        pre = find_address_fields(page)
-        if pre.country is not None and set_country(page, "Deutschland"):
-            page.reload(wait_until="load", timeout=60000)
-            if wait_for_address_form(page, timeout_ms=25000) is None:
-                return scenario, "address form missing after country priming reload"
-            # let knockout re-render and qWFV bind with DE already selected
-            page.wait_for_timeout(4000)
-            log("country primed + page reloaded; extension will see DE")
-
         # Task 5 §4: the address form must already be on screen when capture
         # starts, otherwise the first frames show an unrelated page area.
         form = find_address_fields(page)
@@ -564,8 +583,14 @@ def record_company(
 
         # Recording starts exactly when the form is visible (Task 5 §5).
         video_path.parent.mkdir(parents=True, exist_ok=True)
-        page.screencast.show_actions(cursor="pointer", duration=600)
-        page.screencast.start(path=str(video_path), size=size, fps=8)
+        screencast = page.screencast
+        if "cursor" in signature(screencast.show_actions).parameters:
+            screencast.show_actions(cursor="pointer", duration=600)
+        else:
+            page.evaluate(INJECT_EFFECTS_JS)
+            screencast.show_actions(duration=600)
+        recording_options = {"size": size} if "size" in signature(screencast.start).parameters else {}
+        screencast.start(path=str(video_path), **recording_options)
         started = True
         log(f"recording -> {video_path}")
 
@@ -619,6 +644,7 @@ def process_company_row(
     result["address_source"] = source
     if address is None:
         result["status"] = "skipped_address"
+        result["error"] = "postal address could not be completed"
         return result
     if not (company.get("web") or "").strip():
         mark_company(conn, company["id"], status=int(CompanyStatus.NO_WEBSITE))

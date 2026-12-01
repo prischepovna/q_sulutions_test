@@ -306,10 +306,10 @@ def set_country(page: Page, label: str = "Deutschland", *,
                 allow_retry: bool = True) -> bool:
     """Set the checkout country, preferring the native <select>.
 
-    Returns True when the control afterwards reports the target country
-    (label or ISO name contained, case-insensitive).
+    Returns True when the control reports the selected country after the change.
     """
     wanted = _normalized(label)
+    labels = ["deutschland", "germany", "de"] if wanted == "deutschland" else [wanted]
     loc = _first_visible(page, COUNTRY_SELECTORS)
     if loc is None:
         return False
@@ -317,26 +317,19 @@ def set_country(page: Page, label: str = "Deutschland", *,
         tag = loc.evaluate("el => el.tagName.toLowerCase()")
     except PlaywrightTimeout:
         tag = "select"
-    # Task 5 §6 step 1 belongs to the recorded scenario, so even when the
-    # field already shows the target country (primed before recording) we
-    # re-run the *visible* interaction: click the control and re-select the
-    # same option.
+    # Show the country selection even when the shop defaults to Germany.
     try:
         if tag == "select":
             loc.click(timeout=3000)  # visible interaction for the recording
             target = loc.evaluate(
-                """(el, wanted) => {
+                """(el, labels) => {
                     const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-                    const w = norm(wanted);
                     const options = Array.from(el.options);
-                    const exact = options.find(o => norm(o.text) === w);
-                    const hit = exact || options.find(o => {
-                        const t = norm(o.text);
-                        return t && (t.includes(w) || w.includes(t));
-                    });
-                    return hit ? {value: hit.value, text: hit.text} : null;
+                    const hit = options.find(o => o.value && labels.includes(norm(o.text)))
+                        || options.find(o => o.value && labels.includes(norm(o.value)));
+                    return hit ? hit.value : null;
                 }""",
-                label,
+                labels,
             )
             if not target:
                 return False
@@ -345,8 +338,8 @@ def set_country(page: Page, label: str = "Deutschland", *,
             # the native input/change events, so no synthetic events on top
             # (a second change made knockout reset the select to "").
             for _ in range(3):
-                loc.select_option(value=target["value"])
-                if _wait_country_value(loc, target["value"]):
+                loc.select_option(value=target)
+                if _wait_country_value(loc, target):
                     break
                 dismiss_q_dialog(page)
             else:
@@ -359,26 +352,20 @@ def set_country(page: Page, label: str = "Deutschland", *,
             hit = find_suggestion(page, label)
             if hit is not None:
                 hit.click()
-            else:
-                page.keyboard.press("Enter")
         # The extension may answer with a dialog. Do not fail on it blindly:
         # dismiss first, then trust the actual control value.
         dismiss_q_dialog(page)
-        shown = _normalized(
-            loc.input_value(timeout=2000) if tag != "select"
-            else loc.locator("option:checked").inner_text(timeout=2000)
-        )
-        if not (wanted and (wanted in shown or shown in wanted)):
+        shown = _normalized(loc.input_value(timeout=2000))
+        if tag == "select":
+            return shown == _normalized(target)
+        if shown not in labels:
             if not allow_retry:
                 return False
             # a stale "no country" state: one recovery re-selection
             if not set_country(page, label, allow_retry=False):
                 return False
-            shown = _normalized(
-                loc.input_value(timeout=2000) if tag != "select"
-                else loc.locator("option:checked").inner_text(timeout=2000)
-            )
-        return bool(wanted and (wanted in shown or shown in wanted))
+            shown = _normalized(loc.input_value(timeout=2000))
+        return bool(shown and shown in labels)
     except PlaywrightTimeout:
         dismiss_q_dialog(page)
         return False
@@ -436,29 +423,31 @@ def verify_address_values(
         actual_city = _address_key(_read_value(fields.city))
         if fields.city is None or not actual_city:
             problems.append("city value missing after the scenario")
-        elif expected_city not in actual_city and actual_city not in expected_city:
+        elif actual_city != expected_city:
             problems.append(f"city mismatch: {actual_city!r} vs {expected_city!r}")
 
     expected_street = _address_key(address.get("street"))
     if expected_street:
-        raw_street = _read_value(fields.street)
-        actual_street = _address_key(raw_street)
+        actual_street = _address_key(_read_value(fields.street))
+        house_no = _address_key(address.get("house_no"))
+        street_suffix = f" {house_no}"
+        if house_no and fields.house_no is None:
+            if actual_street.endswith(street_suffix):
+                actual_street = actual_street[:-len(street_suffix)]
+            else:
+                problems.append(
+                    f"house number {house_no!r} not appended to the street")
         if fields.street is None or not actual_street:
             problems.append("street value missing after the scenario")
-        elif expected_street not in actual_street:
+        elif actual_street != expected_street:
             problems.append(
                 f"street mismatch: {actual_street!r} vs {expected_street!r}")
 
-        house_no = _normalized(address.get("house_no"))
-        if house_no:
-            if fields.house_no is not None:
-                actual_house = _normalized(_read_value(fields.house_no))
-                if actual_house != house_no:
-                    problems.append(
-                        f"house number mismatch: {actual_house!r} != {house_no!r}")
-            elif house_no not in _normalized(raw_street).split():
+        if house_no and fields.house_no is not None:
+            actual_house = _address_key(_read_value(fields.house_no))
+            if actual_house != house_no:
                 problems.append(
-                    f"house number {house_no!r} not appended to the street")
+                    f"house number mismatch: {actual_house!r} != {house_no!r}")
 
     return problems
 
@@ -686,7 +675,7 @@ def run_address_entry(
                 # append " <house_no>" to the selected suggestion without
                 # refilling (a refill would discard the selected suggestion)
                 current = _read_value(fields.street)
-                if _normalized(house_no) not in _normalized(current).split():
+                if _address_key(current) != f"{_address_key(street)} {_address_key(house_no)}":
                     _click_field(page, fields.street)
                     page.keyboard.press("End")
                     page.keyboard.type(f" {house_no}", delay=90)
