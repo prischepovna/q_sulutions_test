@@ -8,10 +8,18 @@ videos.db*
 .env
 checkout_screenshots/
 *results*.json
+# Task 5 deliverable 5: keep the sample run, ignore the rest
+!address_video_results.json
 one_url.txt
 test_urls.txt
 /.checkout_runtime/
-address_videos/
+address_videos/*
+!address_videos/nutrimmun_GmbH_1796082016.webm
 .chrome-profile/
 extensions/qwfv-integration-chrome-extension-1.0.0.zip
 extensions/*.zip
+
+# Local test/debug leftovers (not deliverables)
+.pytest_cache/
+/checkout_probe.png
+/diag.png

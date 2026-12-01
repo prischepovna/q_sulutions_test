@@ -2,6 +2,7 @@
 blocker detection, upload/result pipeline). No browser and no live DB."""
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -213,6 +214,36 @@ def test_process_company_row_success_uploads_and_updates(monkeypatch, tmp_path):
     assert res["city_autofilled"] is True and res["street_suggested"] is True
 
 
+def test_scenario_errors_block_success(monkeypatch, tmp_path):
+    """A video without the required scenario must not mark the company done."""
+    from address_entry import ScenarioResult
+
+    monkeypatch.setattr(cav, "ensure_postal_address",
+                        lambda *a, **k: ({"postcode": "1", "city": "C",
+                                          "street": "S", "house_no": "2"}, "DB"))
+    video = tmp_path / "v.webm"
+    video.write_bytes(b"x" * 100)
+
+    def fake_record(context, company, address, path, size, log):
+        path.write_bytes(b"webm")
+        return ScenarioResult(
+            city_autofilled=False,
+            errors=["extension not bound to the form within 12s"],
+        ), None
+
+    uploaded, marks = [], []
+    monkeypatch.setattr(cav, "record_company", fake_record)
+    monkeypatch.setattr(cav, "UploadVideo",
+                        lambda *a: uploaded.append(a) or "http://srv/v.webm")
+    monkeypatch.setattr(cav, "mark_company", lambda conn, cid, **kw: marks.append(kw))
+    args = SimpleNamespace(video_dir=str(tmp_path), width=1280, height=720,
+                           server="http://srv", model=None)
+    res = cav.process_company_row(FakeConn(FakeCursor()), None, _company(), args, "k")
+    assert res["status"] == "failed"
+    assert "scenario incomplete" in res["error"]
+    assert uploaded == [] and marks == []
+
+
 def test_results_json_written(tmp_path):
     out = tmp_path / "r.json"
     out.write_text(json.dumps([{"company_name": "A", "status": "ok"}]),
@@ -231,3 +262,34 @@ def test_parse_args_env_defaults(monkeypatch):
     assert args.server == "http://srv:9"
     assert args.limit == 2 and args.stop_on_first
     assert args.width == 1280 and args.height == 720
+
+
+def test_env_file_values_reach_arg_defaults(tmp_path, monkeypatch):
+    """--env-file must be loaded before parse_args builds env defaults."""
+    env = tmp_path / "custom.env"
+    env.write_text("QWFV_SERVER=http://from-env-file:1234\n", encoding="utf-8")
+    monkeypatch.delenv("QWFV_SERVER", raising=False)
+    cav.load_env_file(["--env-file", str(env)])
+    args = cav.parse_args(["--env-file", str(env)])
+    assert args.server == "http://from-env-file:1234"
+
+
+def test_logger_survives_characters_missing_from_console(monkeypatch):
+    """German umlauts must not abort a run when stdout is cp1251."""
+    stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1251", errors="strict")
+    monkeypatch.setattr("sys.stdout", stream)
+    cav.make_logger("München GmbH")("Straße 12, München — 80331")
+    stream.flush()
+
+
+def test_width_height_are_honoured_and_validated():
+    args = cav.parse_args(["--width", "1024", "--height", "768"])
+    assert (args.width, args.height) == (1024, 768)
+    with pytest.raises(SystemExit):
+        cav.parse_args(["--width", "100"])
+
+
+def test_db_password_must_come_from_the_environment(monkeypatch):
+    monkeypatch.delenv("DB_PASSWORD", raising=False)
+    with pytest.raises(RuntimeError, match="DB_PASSWORD"):
+        cav.get_db_connection(retries=1)

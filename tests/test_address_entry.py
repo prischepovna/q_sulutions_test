@@ -13,7 +13,14 @@ import threading
 
 import pytest
 
-from address_entry import find_suggestion, run_address_entry, wait_for_address_form
+from address_entry import (
+    find_address_fields,
+    find_suggestion,
+    run_address_entry,
+    set_country,
+    verify_address_values,
+    wait_for_address_form,
+)
 
 HTML = """<!doctype html><html><body>
 <form>
@@ -107,6 +114,34 @@ def test_full_scenario_without_autofill(fake_checkout_page):
     assert not result.errors
 
 
+def test_prefilled_city_is_not_reported_as_autofill(fake_checkout_page):
+    """A saved/pre-filled city (persistent profile) is not extension autofill."""
+    page = fake_checkout_page
+    page.evaluate("document.getElementById('city').value = 'Altstadt'")
+    result = run_address_entry(page, {
+        "postcode": "15711",
+        "city": "Koenigs Wusterhausen",
+        "street": "Bahnhofstrasse",
+        "house_no": "12",
+    })
+    assert result.city_autofilled is False
+    assert result.city_selected_from_suggestions is True
+    assert page.input_value("#city") == "Koenigs Wusterhausen"
+
+
+def test_prefilled_postcode_is_replaced_not_appended(fake_checkout_page):
+    page = fake_checkout_page
+    page.evaluate("document.getElementById('postcode').value = '99999'")
+    result = run_address_entry(page, {
+        "postcode": "15711",
+        "city": "Koenigs Wusterhausen",
+        "street": "Bahnhofstrasse",
+        "house_no": "12",
+    })
+    assert result.postcode_typed
+    assert page.input_value("#postcode") == "15711"
+
+
 def test_find_suggestion_matches_case_insensitively(fake_checkout_page):
     page = fake_checkout_page
     page.fill("#city", "koenigs wusterhausen")
@@ -114,3 +149,119 @@ def test_find_suggestion_matches_case_insensitively(fake_checkout_page):
     assert hit is not None
     page.evaluate("document.getElementById('list').style.display='none'")
     page.fill("#city", "")
+
+
+def test_find_suggestion_matches_german_transliteration(fake_checkout_page):
+    """DB 'Bahnhofstrasse' must match an extension suggestion 'Bahnhofstraße'."""
+    page = fake_checkout_page
+    page.fill("#street_1", "Bahnhofstrasse")  # renders the suggestion item
+    hit = find_suggestion(page, "Bahnhofstraße")
+    assert hit is not None
+    page.evaluate("document.getElementById('list').style.display='none'")
+    page.fill("#street_1", "")
+
+
+def test_missing_city_suggestion_is_reported(fake_checkout_page):
+    """No autocomplete + manual typing must not silently count as success."""
+    page = fake_checkout_page
+    result = run_address_entry(page, {
+        "postcode": "15711",
+        "city": "Unbekanntstadt",
+        "street": "Bahnhofstrasse",
+        "house_no": "12",
+    })
+    assert result.city_selected_from_suggestions is False
+    assert any("city" in e and "suggestion" in e for e in result.errors)
+
+
+def test_missing_street_suggestion_is_reported(fake_checkout_page):
+    page = fake_checkout_page
+    result = run_address_entry(page, {
+        "postcode": "15711",
+        "city": "Koenigs Wusterhausen",
+        "street": "Weg",
+        "house_no": "12",
+    })
+    assert result.street_typed_manually is True
+    assert any("street" in e and "suggestion" in e for e in result.errors)
+
+
+ADDRESS = {"postcode": "15711", "city": "Koenigs Wusterhausen",
+           "street": "Bahnhofstrasse", "house_no": "12"}
+
+
+def test_verify_address_values_accepts_the_db_address(fake_checkout_page):
+    page = fake_checkout_page
+    fields = find_address_fields(page)
+    page.fill("#postcode", "15711")
+    page.fill("#city", "Koenigs Wusterhausen")
+    page.fill("#street_1", "Bahnhofstrasse 12")
+    assert verify_address_values(page, fields, ADDRESS) == []
+
+
+def test_verify_address_values_accepts_transliterated_street(fake_checkout_page):
+    """The extension may offer 'Bahnhofstraße' for a DB 'Bahnhofstrasse'."""
+    page = fake_checkout_page
+    fields = find_address_fields(page)
+    page.fill("#postcode", "15711")
+    page.fill("#city", "Königs Wusterhausen")
+    page.fill("#street_1", "Bahnhofstraße 12")
+    assert verify_address_values(page, fields, ADDRESS) == []
+
+
+def test_verify_address_values_flags_wrong_values(fake_checkout_page):
+    page = fake_checkout_page
+    fields = find_address_fields(page)
+    page.fill("#postcode", "99999")
+    page.fill("#city", "Bremen")
+    page.fill("#street_1", "Hauptstrasse 7")
+    problems = verify_address_values(page, fields, ADDRESS)
+    assert any("postcode" in p for p in problems)
+    assert any("city" in p for p in problems)
+    assert any("street" in p for p in problems)
+    assert any("house number" in p for p in problems)
+
+
+def test_set_country_visible_even_when_already_selected(fake_checkout_page):
+    """Task 5 §6 step 1 must be inside the recording: re-selecting an
+    already-selected country still clicks the control and re-fires change."""
+    page = fake_checkout_page
+    page.evaluate("""() => {
+        const sel = document.getElementById('country_id');
+        sel.value = 'DE';
+        window.__changeCount = 0;
+        sel.addEventListener('change', () => window.__changeCount++);
+    }""")
+    assert set_country(page, "Deutschland")
+    assert page.evaluate("window.__changeCount") >= 1
+    assert page.eval_on_selector("#country_id", "el => el.value") == "DE"
+    # a select that cannot be re-selected to the target must report failure
+    page.evaluate("document.getElementById('country_id').value = ''")
+    assert set_country(page, "Atlantis") is False
+
+
+def test_set_country_recovers_when_magento_resets_the_select(fake_checkout_page):
+    """Magento empties the country select while it re-renders the region list.
+
+    Reproduces the nutrimmun failure: the first change is wiped by the shop,
+    and set_country must notice that and re-apply the value.
+    """
+    page = fake_checkout_page.context.browser.new_context().new_page()
+    page.set_content("""
+        <select id="country_id" name="country_id">
+          <option value="">Bitte wählen</option>
+          <option value="DE">Deutschland</option>
+        </select>
+        <script>
+          window.__attempts = 0;
+          const el = document.getElementById('country_id');
+          el.addEventListener('change', () => {
+            if (window.__attempts++ === 0) {
+              setTimeout(() => { el.value = ''; }, 80);
+            }
+          });
+        </script>
+    """)
+    assert set_country(page, "Deutschland")
+    assert page.input_value("#country_id") == "DE"
+    page.context.close()

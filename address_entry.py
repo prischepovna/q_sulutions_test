@@ -21,6 +21,7 @@ selectors below are configurable module constants; generic
 from __future__ import annotations
 
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -218,13 +219,15 @@ def _normalized(text: str | None) -> str:
 
 
 def find_suggestion(page: Page, target: str, container: str | None = None) -> Locator | None:
-    """Return a visible suggestion option whose text equals `target`.
+    """Return a visible suggestion option whose text matches `target`.
 
-    The extension list is shop-specific; match by exact trimmed, case-folded
-    text on SUGGESTION_ITEM, then fall back to any visible option-like node
-    anywhere in the DOM with that exact text.
+    The extension list is shop-specific; match by trimmed, case-folded text
+    on SUGGESTION_ITEM (tolerating German transliteration such as
+    "Bahnhofstraße" vs "Bahnhofstrasse"), then fall back to any visible
+    option-like node anywhere in the DOM with that exact text.
     """
     wanted = _normalized(target)
+    wanted_key = _address_key(target)
     scopes = [container] if container else [None, SUGGESTION_CONTAINER]
     for scope in scopes:
         root = page.locator(scope) if scope else page
@@ -241,7 +244,7 @@ def find_suggestion(page: Page, target: str, container: str | None = None) -> Lo
                 text = _normalized(item.inner_text(timeout=1000))
             except PlaywrightTimeout:
                 continue
-            if text == wanted:
+            if text == wanted or _address_key(text) == wanted_key:
                 return item
     # generic fallback: exact-text node inside any open popup/list container
     try:
@@ -275,7 +278,32 @@ def visible_suggestions(page: Page) -> list[str]:
     return texts
 
 
-def set_country(page: Page, label: str = "Deutschland") -> bool:
+def _wait_country_value(loc: Locator, value: str, timeout: float = 2.0,
+                        settle: float = 0.4) -> bool:
+    """True when the select reports `value` and keeps it for `settle` seconds.
+
+    Magento re-renders the country select after a change (region list load),
+    so reading the value once right after `select_option` is not enough.
+    """
+    deadline = time.monotonic() + timeout
+    stable_since: float | None = None
+    while time.monotonic() < deadline:
+        try:
+            current = loc.input_value(timeout=500)
+        except PlaywrightTimeout:
+            current = None
+        if current == value:
+            stable_since = stable_since or time.monotonic()
+            if time.monotonic() - stable_since >= settle:
+                return True
+        else:
+            stable_since = None
+        time.sleep(0.15)
+    return False
+
+
+def set_country(page: Page, label: str = "Deutschland", *,
+                allow_retry: bool = True) -> bool:
     """Set the checkout country, preferring the native <select>.
 
     Returns True when the control afterwards reports the target country
@@ -289,32 +317,38 @@ def set_country(page: Page, label: str = "Deutschland") -> bool:
         tag = loc.evaluate("el => el.tagName.toLowerCase()")
     except PlaywrightTimeout:
         tag = "select"
-    # already on the target country (e.g. after the priming reload): verify
-    # without touching the control so the extension's cached state survives.
-    try:
-        if tag == "select":
-            current = _normalized(loc.locator("option:checked").inner_text(timeout=1000))
-            if current and (wanted in current or current in wanted):
-                return True
-        elif wanted and wanted in _normalized(loc.input_value(timeout=1000)):
-            return True
-    except PlaywrightTimeout:
-        pass
+    # Task 5 §6 step 1 belongs to the recorded scenario, so even when the
+    # field already shows the target country (primed before recording) we
+    # re-run the *visible* interaction: click the control and re-select the
+    # same option.
     try:
         if tag == "select":
             loc.click(timeout=3000)  # visible interaction for the recording
-            options = loc.locator("option")
-            for i in range(options.count()):
-                opt = options.nth(i)
-                text = _normalized(opt.inner_text(timeout=1000))
-                if wanted in text or text in wanted:
-                    loc.select_option(index=i)
-                    # knockout/Magento react to the dispatched change event
-                    loc.evaluate(
-                        "el => { el.dispatchEvent(new Event('change', {bubbles: true}));"
-                        " el.dispatchEvent(new Event('keyup', {bubbles: true})); }"
-                    )
+            target = loc.evaluate(
+                """(el, wanted) => {
+                    const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    const w = norm(wanted);
+                    const options = Array.from(el.options);
+                    const exact = options.find(o => norm(o.text) === w);
+                    const hit = exact || options.find(o => {
+                        const t = norm(o.text);
+                        return t && (t.includes(w) || w.includes(t));
+                    });
+                    return hit ? {value: hit.value, text: hit.text} : null;
+                }""",
+                label,
+            )
+            if not target:
+                return False
+            # Select by value: an index drifts when Magento re-renders the
+            # option list after the country change. Playwright already fires
+            # the native input/change events, so no synthetic events on top
+            # (a second change made knockout reset the select to "").
+            for _ in range(3):
+                loc.select_option(value=target["value"])
+                if _wait_country_value(loc, target["value"]):
                     break
+                dismiss_q_dialog(page)
             else:
                 return False
         else:
@@ -327,13 +361,23 @@ def set_country(page: Page, label: str = "Deutschland") -> bool:
                 hit.click()
             else:
                 page.keyboard.press("Enter")
-        # the extension may answer with a dialog when it still sees no country
-        if dismiss_q_dialog(page):
-            return False
+        # The extension may answer with a dialog. Do not fail on it blindly:
+        # dismiss first, then trust the actual control value.
+        dismiss_q_dialog(page)
         shown = _normalized(
             loc.input_value(timeout=2000) if tag != "select"
             else loc.locator("option:checked").inner_text(timeout=2000)
         )
+        if not (wanted and (wanted in shown or shown in wanted)):
+            if not allow_retry:
+                return False
+            # a stale "no country" state: one recovery re-selection
+            if not set_country(page, label, allow_retry=False):
+                return False
+            shown = _normalized(
+                loc.input_value(timeout=2000) if tag != "select"
+                else loc.locator("option:checked").inner_text(timeout=2000)
+            )
         return bool(wanted and (wanted in shown or shown in wanted))
     except PlaywrightTimeout:
         dismiss_q_dialog(page)
@@ -356,6 +400,69 @@ def _extension_filled(loc: Locator) -> bool:
         return False
 
 
+def _address_key(text: str | None) -> str:
+    """Comparison key tolerant to case, spacing and German transliteration.
+
+    Lets "Bahnhofstraße" match "Bahnhofstrasse" while still catching a click
+    on the wrong suggestion ("Hauptstrasse" vs "Bahnhofstrasse").
+    """
+    key = _normalized(text)
+    for source, target in (("ß", "ss"), ("ä", "ae"), ("ö", "oe"), ("ü", "ue")):
+        key = key.replace(source, target)
+    return key.strip(" ,.")
+
+
+def verify_address_values(
+    page: Page, fields: AddressFields, address: dict[str, str | None]
+) -> list[str]:
+    """Post-condition: the form must hold the address from the database.
+
+    Returns a list of human-readable mismatches; the caller records them as
+    scenario errors, so a video with a wrong postcode/city/street (wrong
+    suggestion clicked, value overwritten by the shop) is never uploaded as
+    a success.
+    """
+    problems: list[str] = []
+
+    expected_postcode = re.sub(r"\s+", "", address.get("postcode") or "")
+    if expected_postcode:
+        actual_postcode = re.sub(r"\s+", "", _read_value(fields.postcode))
+        if fields.postcode is None or actual_postcode != expected_postcode:
+            problems.append(
+                f"postcode mismatch: {actual_postcode!r} != {expected_postcode!r}")
+
+    expected_city = _address_key(address.get("city"))
+    if expected_city:
+        actual_city = _address_key(_read_value(fields.city))
+        if fields.city is None or not actual_city:
+            problems.append("city value missing after the scenario")
+        elif expected_city not in actual_city and actual_city not in expected_city:
+            problems.append(f"city mismatch: {actual_city!r} vs {expected_city!r}")
+
+    expected_street = _address_key(address.get("street"))
+    if expected_street:
+        raw_street = _read_value(fields.street)
+        actual_street = _address_key(raw_street)
+        if fields.street is None or not actual_street:
+            problems.append("street value missing after the scenario")
+        elif expected_street not in actual_street:
+            problems.append(
+                f"street mismatch: {actual_street!r} vs {expected_street!r}")
+
+        house_no = _normalized(address.get("house_no"))
+        if house_no:
+            if fields.house_no is not None:
+                actual_house = _normalized(_read_value(fields.house_no))
+                if actual_house != house_no:
+                    problems.append(
+                        f"house number mismatch: {actual_house!r} != {house_no!r}")
+            elif house_no not in _normalized(raw_street).split():
+                problems.append(
+                    f"house number {house_no!r} not appended to the street")
+
+    return problems
+
+
 def _click_field(page: Page, loc: Locator) -> None:
     """Click an input, clearing the qWFV modal if it steals the click."""
     loc.scroll_into_view_if_needed(timeout=5000)
@@ -368,9 +475,23 @@ def _click_field(page: Page, loc: Locator) -> None:
             raise
 
 
+def _clear_field(page: Page, loc: Locator) -> None:
+    """Empty an input so typing appends nothing to a pre-filled value.
+
+    A persistent Chrome profile can restore a saved postcode/city/street, and
+    typing on top of it would record a corrupted address.
+    """
+    try:
+        loc.fill("", timeout=2000)
+    except PlaywrightTimeout:
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Delete")
+
+
 def click_and_type(page: Page, loc: Locator, text: str, delay_ms: int = 120) -> None:
-    """Real mouse click into the field, then type with visible keystrokes."""
+    """Real mouse click into the field, clear it, then type visibly."""
     _click_field(page, loc)
+    _clear_field(page, loc)
     page.keyboard.type(text, delay=delay_ms)
 
 
@@ -382,8 +503,9 @@ def type_letter_by_letter(
     pause_range: tuple[float, float] = LETTER_PAUSE_RANGE,
     log: Callable[[str], None] | None = None,
     on_dialog: Callable[[str], None] | None = None,
+    clear: bool = True,
 ) -> Locator | None:
-    """Click the field and type `value` one letter at a time.
+    """Click the field, clear it and type `value` one letter at a time.
 
     After every letter wait 500-700 ms (the extension needs the pause to
     fetch candidates), then look for the target in the suggestion list. On
@@ -395,6 +517,8 @@ def type_letter_by_letter(
     log = log or (lambda msg: None)
     loc.scroll_into_view_if_needed(timeout=5000)
     _click_field(page, loc)
+    if clear:
+        _clear_field(page, loc)
     for ch in value:
         page.keyboard.type(ch, delay=40)
         time.sleep(random.uniform(*pause_range))
@@ -467,6 +591,9 @@ def run_address_entry(
     if fields.postcode is None or not postcode:
         res.errors.append("postcode field or value missing")
         return res
+    # City value before the postcode is known: a persistent profile can
+    # restore a saved address, and that must not be mistaken for autofill.
+    city_before = _read_value(fields.city).strip()
     try:
         click_and_type(page, fields.postcode, postcode)
         # qWFV validates the postcode (city autofill, dialogs) on blur only
@@ -484,13 +611,13 @@ def run_address_entry(
     dismiss_q_dialog(page)
 
     # 3. poll for async city autofill before typing anything into the city
-    before = _read_value(fields.city)
     deadline = time.monotonic() + AUTOFILL_POLL_SECONDS
     try:
         while time.monotonic() < deadline:
             if fields.city is not None and (
-                (_read_value(fields.city).strip() and _read_value(fields.city) != before)
-                or _extension_filled(fields.city)
+                ((_read_value(fields.city).strip()
+                  and _read_value(fields.city).strip() != city_before)
+                 or _extension_filled(fields.city))
             ):
                 res.city_autofilled = True
                 break
@@ -510,7 +637,8 @@ def run_address_entry(
             # focusing the city blurs the postcode -> late autofill chance
             _click_field(page, fields.city)
             time.sleep(1.0)
-            if _read_value(fields.city).strip() or _extension_filled(fields.city):
+            value_now = _read_value(fields.city).strip()
+            if (value_now and value_now != city_before) or _extension_filled(fields.city):
                 res.city_autofilled = True
             else:
                 hit = type_letter_by_letter(page, fields.city, city, log=log,
@@ -519,6 +647,10 @@ def run_address_entry(
                     _click_field(page, hit)  # real mouse selection
                     res.city_selected_from_suggestions = True
                 else:
+                    # The task requires a mouse click on the suggestion list;
+                    # a silent manual fallback must not pass as success.
+                    res.errors.append(
+                        "city: no matching suggestion, value typed manually")
                     _close_open_suggestions(page)
         except Exception as exc:
             res.errors.append(f"city: {type(exc).__name__}: {exc}")
@@ -534,6 +666,8 @@ def run_address_entry(
                 time.sleep(random.uniform(*LETTER_PAUSE_RANGE))
             else:
                 res.street_typed_manually = True
+                res.errors.append(
+                    "street: no matching suggestion, value typed manually")
                 _close_open_suggestions(page)
         except Exception as exc:
             res.errors.append(f"street: {type(exc).__name__}: {exc}")
@@ -545,6 +679,7 @@ def run_address_entry(
         try:
             if fields.house_no is not None:
                 _click_field(page, fields.house_no)
+                _clear_field(page, fields.house_no)
                 page.keyboard.type(house_no, delay=90)
                 res.house_no_mode = "separate_field"
             elif fields.street is not None:
@@ -561,4 +696,14 @@ def run_address_entry(
             dismiss_q_dialog(page)
         except Exception as exc:
             res.errors.append(f"house_no: {type(exc).__name__}: {exc}")
+
+    # 7. post-condition: the recorded form must hold the DB address, otherwise
+    # a wrong suggestion click or a shop-side overwrite would be uploaded.
+    try:
+        problems = verify_address_values(page, fields, address)
+    except Exception as exc:
+        problems = [f"verification: {type(exc).__name__}: {exc}"]
+    for problem in problems:
+        log(f"address check: {problem}")
+    res.errors.extend(problems)
     return res

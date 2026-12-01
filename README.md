@@ -131,7 +131,9 @@ only, so the id is read from an injected `chrome-extension://` resource and
 from the `.q-autocomplete-container` DOM, not from a service worker), reuses
 the Task 3 Impressum extraction for incomplete addresses (missing rows are
 marked `status=3` and skipped), walks cart → checkout like Task 4, then runs
-the deterministic scenario from `address_entry.py`: country = Deutschland,
+the deterministic scenario from `address_entry.py`: country = Deutschland
+(re-selected with a visible click inside the recording, even when the priming
+reload already set it — Task 5 §6 step 1 must be part of the captured video),
 postcode entry + async city-autofill poll, city/street typed letter-by-letter
 with a 500–700 ms pause per letter and selected with a real mouse click from
 the suggestion list, house number appended after the street separated by a

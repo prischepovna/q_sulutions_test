@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
@@ -74,9 +74,54 @@ CLOSE_BUTTON = re.compile(
 )
 
 
+def _configure_stdio() -> None:
+    """Keep logging alive for non-ASCII names (German umlauts, Cyrillic).
+
+    A Windows console in cp1251/cp1252 raises UnicodeEncodeError on
+    ``print("München")`` and would abort the recorded scenario mid-way.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
+def load_env_file(argv: list[str] | None = None) -> None:
+    """Load `.env` (or --env-file) before argparse reads env-based defaults.
+
+    Two quirks are handled here:
+    * `parse_args` builds defaults from `os.environ`, so the file must be read
+      first, otherwise QWFV_*/DEEPSEEK_MODEL values in `.env` are ignored.
+    * importing `magento_cart_agent` sets PYTHON_DOTENV_DISABLED=1 (for Browser
+      Use), which makes `load_dotenv()` a no-op process-wide. Reading the
+      values with `dotenv_values` keeps `.env` working for this tool.
+    """
+    argv = list(sys.argv[1:] if argv is None else argv)
+    env_file = Path(".env")
+    for index, arg in enumerate(argv):
+        if arg == "--env-file" and index + 1 < len(argv):
+            env_file = Path(argv[index + 1])
+        elif arg.startswith("--env-file="):
+            env_file = Path(arg.split("=", 1)[1])
+    if not env_file.is_file():
+        return
+    for key, value in dotenv_values(env_file).items():
+        if value is not None:
+            os.environ.setdefault(key, value)  # never override the real env
+
+
 def make_logger(company: str) -> Callable[[str], None]:
     def log(msg: str) -> None:
-        print(f"[{company}] {msg}", flush=True)
+        line = f"[{company}] {msg}"
+        try:
+            print(line, flush=True)
+        except UnicodeEncodeError:
+            # stdout could not be reconfigured (e.g. a captured stream):
+            # degrade the offending characters instead of crashing the run.
+            encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+            print(line.encode(encoding, "replace").decode(encoding, "replace"),
+                  flush=True)
     return log
 
 
@@ -86,12 +131,18 @@ def make_logger(company: str) -> Callable[[str], None]:
 
 def get_db_connection(retries: int = 3, delay: float = 1.0):
     """Connect to the Task 1 PostgreSQL using DB_* environment variables."""
+    # No hard-coded credentials (Task 5 constraints): the password must come
+    # from the environment / .env, never from a default in the source.
+    password = os.environ.get("DB_PASSWORD")
+    if not password:
+        raise RuntimeError(
+            "DB_PASSWORD is not set; configure it in .env (see .env.example)")
     params = dict(
         host=os.environ.get("DB_HOST", "localhost"),
         port=os.environ.get("DB_PORT", "5432"),
         dbname=os.environ.get("DB_NAME", "videos"),
         user=os.environ.get("DB_USER", "video_user"),
-        password=os.environ.get("DB_PASSWORD", "video_pass"),
+        password=password,
         cursor_factory=RealDictCursor,
         connect_timeout=5,
     )
@@ -500,6 +551,17 @@ def record_company(
             page.wait_for_timeout(4000)
             log("country primed + page reloaded; extension will see DE")
 
+        # Task 5 §4: the address form must already be on screen when capture
+        # starts, otherwise the first frames show an unrelated page area.
+        form = find_address_fields(page)
+        anchor = form.postcode or form.city or form.street
+        if anchor is not None:
+            try:
+                anchor.scroll_into_view_if_needed(timeout=5000)
+                page.wait_for_timeout(500)
+            except Exception as exc:
+                log(f"scroll into view failed: {exc}")
+
         # Recording starts exactly when the form is visible (Task 5 §5).
         video_path.parent.mkdir(parents=True, exist_ok=True)
         page.screencast.show_actions(cursor="pointer", duration=600)
@@ -520,7 +582,16 @@ def record_company(
                 page.screencast.stop()
                 log("screencast stopped, file written")
             except Exception as exc:
-                error = error or f"screencast.stop failed: {exc}"
+                # The page/browser may already be gone (crash, closed tab).
+                # Keep a usable file if one was written and report the reason.
+                msg = f"screencast.stop failed: {exc}"
+                log(msg)
+                try:
+                    usable = video_path.exists() and video_path.stat().st_size > 0
+                except OSError:
+                    usable = False
+                if not usable:
+                    error = error or msg
         try:
             page.close()
         except Exception:
@@ -562,6 +633,12 @@ def process_company_row(
         {"width": args.width, "height": args.height}, log,
     )
     result.update(scenario.to_record())
+    if error is None and scenario.errors:
+        # A recording that misses part of the required scenario (extension not
+        # bound, city/street not selected, ...) must not count as success:
+        # uploading it would mark the company as done and the idempotent
+        # re-run would skip it forever.
+        error = "scenario incomplete: " + "; ".join(scenario.errors)
     result["error"] = error
 
     if error is None and video_path.exists() and video_path.stat().st_size > 0:
@@ -608,13 +685,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Per-company results JSON path.")
     parser.add_argument("--model", default=os.environ.get("DEEPSEEK_MODEL"),
                         help="DeepSeek model for the Impressum fallback.")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    # Honour --width/--height as given (they used to be silently raised to
+    # 1280x720), but reject values that cannot produce a usable recording.
+    if args.width < 320 or args.height < 240:
+        parser.error("--width/--height must be at least 320x240")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
+    load_env_file(argv)
     args = parse_args(argv)
-    if args.env_file and Path(args.env_file).exists():
-        load_dotenv(args.env_file)
     api_key = os.environ.get("DEEPSEEK_API_KEY")
 
     try:
@@ -644,7 +726,7 @@ def main(argv: list[str] | None = None) -> int:
         with sync_playwright() as p:
             context = launch_context(
                 p, Path(args.extension_dir), Path(args.profile_dir),
-                max(args.width, 1280), max(args.height, 720), args.reset_profile,
+                args.width, args.height, args.reset_profile,
             )
             try:
                 for company in companies:
