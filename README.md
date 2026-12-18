@@ -173,6 +173,83 @@ company failed (or DB unreachable).
 
 ---
 
+## Task 6 · Shareable HTML5 video player (`/watch`, `make_video_links.py`)
+
+Serves a native HTML5 `<video controls>` player page for each company that
+has a video and a shareable link token. The URL carries only an opaque
+keyed hash instead of the sequential `companies.id`:
+
+```text
+http://<host>/watch?id=<HMAC-SHA256(VIDEO_LINK_SECRET, str(company_id))>
+```
+
+### 1. Secret
+
+`VIDEO_LINK_SECRET` is required and read from the environment / `.env` only
+(never committed, no default in code):
+
+```powershell
+python -c "import secrets; print(secrets.token_hex(32))"
+```
+
+Put the output into `.env` as `VIDEO_LINK_SECRET=...` and optionally
+`VIDEO_BASE_URL=http://localhost:8000`. `docker-compose.yml` passes both
+variables to the `web` container.
+
+### 2. Generating links
+
+```powershell
+python make_video_links.py
+python make_video_links.py --company "nutrimmun GmbH"
+python make_video_links.py --base-url http://localhost:8000
+python make_video_links.py --force
+```
+
+The script selects companies that have a row in `videos`
+(`companies.id -> companies.company_name -> videos.company_name -> videos.video_url`),
+computes `link_token = HMAC-SHA256(VIDEO_LINK_SECRET, str(id)).hexdigest()`,
+stores it in `companies.link_token`, and prints
+`<base-url>/watch?id=<token>`. Re-running without `--force` skips companies
+that already have a token. `--force` regenerates all tokens — use it after
+rotating `VIDEO_LINK_SECRET`, because the old links become invalid. Inside
+Docker:
+
+```bash
+docker compose exec web python /app/make_video_links.py
+```
+
+### 3. Player page and view tracking
+
+- `GET /watch?id=<token>` — missing/blank `id` returns `400`; an unknown
+  token (or a company without a video) returns a generic `404` ("link invalid
+  or unknown"). A valid token renders the player with
+  `<source src="<videos.video_url>" type="video/webm|video/mp4|...">`;
+  the MIME type is derived from the file extension.
+- The page uses vanilla JavaScript only. It accumulates actual playback time
+  (`play`/`playing` start the timer; `pause`, `seeking`, `waiting`, `stalled`,
+  `ended` stop it), reports on the video's `ended` event and on `pagehide`
+  via `navigator.sendBeacon('/watch_progress', ...)` (fallback:
+  `fetch(..., {keepalive: true})`).
+- `POST /watch_progress` accepts JSON `{"token": "...", "seconds": <float>}`.
+  Views of `<= 5` seconds return `200` and store nothing. Longer views update
+  `companies.video_opened = GREATEST(video_opened, seconds)` (longest view
+  wins), rounding seconds to the nearest integer; values above 24 h are
+  clamped. Unknown token → `404`.
+- On `ended` the hidden `#endscreen` block is shown: "Try our Demo Shop"
+  linking to https://demo.magento.qaddress.com (`target="_blank"`,
+  `rel="noopener"`); there is no auto-navigation or autoplay.
+
+### 4. Schema
+
+`schema.sql` adds idempotently:
+
+```sql
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS link_token TEXT UNIQUE;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS video_opened INTEGER NOT NULL DEFAULT 0;
+```
+
+---
+
 ## Task 3 Features: Impressum & Imprint Extraction with DeepSeek
 
 ### 1. Token Optimization ("Sandwich Cutting")
@@ -216,7 +293,8 @@ docker-compose.yml      Docker Compose services (web, db), volumes, healthchecks
 schema.sql              PostgreSQL schema for companies and videos tables
 companies.csv           Sample CSV file with company websites
 input.csv               Sample CSV input
-web_service.py          Flask app with CSV upload, company queries, and video endpoints
+web_service.py          Flask app with CSV upload, company queries, video endpoints, /watch and /watch_progress
+make_video_links.py     Task 6 CLI: generates, stores, and prints shareable /watch?id=... links
 impressum.py            Impressum link discovery, HTML cleanup, token optimization, DeepSeek client
 enrich_companies.py     CLI runner to enrich pending companies from PostgreSQL
 magento_cart_agent.py   Task 4 Browser-Use + Playwright/CDP Magento checkout agent
@@ -305,6 +383,11 @@ curl "http://localhost:8000/companies/nutrimmun%20GmbH"
 - `POST /process`: Trigger zoom processing on uploaded video.
 - `GET /get_video_url?company_name=<name>`: Retrieve processed video URL.
 - `GET /media/<filename>`: Static media streaming.
+
+### 5. Shareable Player Endpoints (Task 6)
+- `GET /watch?id=<token>`: HTML5 player page for the token's company video.
+- `POST /watch_progress`: JSON `{"token": "...", "seconds": <float>}`; updates
+  `companies.video_opened` when `seconds > 5` using `GREATEST`.
 
 ---
 

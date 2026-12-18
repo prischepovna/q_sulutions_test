@@ -39,3 +39,7 @@ CREATE TABLE IF NOT EXISTS companies (
 
 CREATE INDEX IF NOT EXISTS idx_companies_status ON companies(status);
 CREATE INDEX IF NOT EXISTS idx_companies_name ON companies(company_name);
+
+-- Task 6: shareable video links
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS link_token TEXT UNIQUE;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS video_opened INTEGER NOT NULL DEFAULT 0;

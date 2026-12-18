@@ -1,24 +1,38 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import hmac
 import io
+import logging
+import math
 import os
 import sys
 import time
 import subprocess
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 load_dotenv()
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
-from flask import Flask, request, jsonify, send_from_directory, g
+from flask import Flask, request, jsonify, send_from_directory, g, render_template_string
 
 app = Flask(__name__)
+logger = logging.getLogger(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOAD_FOLDER = os.environ.get('UPLOAD_FOLDER', os.path.join(BASE_DIR, 'uploads'))
+
+# Task 6: HMAC key for obfuscated /watch?id=<token> links. Comes from the
+# environment only; there is deliberately no default and no hard-coded value.
+VIDEO_LINK_SECRET = os.environ.get('VIDEO_LINK_SECRET')
+
+# Watched time is stored as INTEGER seconds; anything above 24 h is clamped.
+MAX_WATCH_SECONDS = 24 * 60 * 60
+MIN_COUNTED_WATCH_SECONDS = 5
 
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
@@ -60,6 +74,8 @@ SCHEMA_FALLBACK_SQL = '''
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE companies ADD COLUMN IF NOT EXISTS link_token TEXT UNIQUE;
+    ALTER TABLE companies ADD COLUMN IF NOT EXISTS video_opened INTEGER NOT NULL DEFAULT 0;
     CREATE INDEX IF NOT EXISTS idx_companies_status ON companies(status);
     CREATE INDEX IF NOT EXISTS idx_companies_name ON companies(company_name);
 '''
@@ -81,6 +97,46 @@ def _db_params():
         'user': os.environ.get('DB_USER', 'video_user'),
         'password': os.environ.get('DB_PASSWORD', 'video_pass'),
     }
+
+
+def make_link_token(company_id: int, secret: str | None = None) -> str:
+    """Opaque shareable-link token: HMAC-SHA256(VIDEO_LINK_SECRET, str(company_id)).
+
+    There is no reverse mapping: /watch resolves the token by looking it up in
+    companies.link_token. The secret is read from the environment only.
+    """
+    key = secret if secret is not None else VIDEO_LINK_SECRET
+    if not key:
+        logger.error('VIDEO_LINK_SECRET is not configured')
+        raise RuntimeError(
+            'VIDEO_LINK_SECRET is not set; generate one with '
+            'python -c "import secrets; print(secrets.token_hex(32))" '
+            'and add it to .env / the container environment'
+        )
+    return hmac.new(
+        key.encode('utf-8'),
+        str(company_id).encode('utf-8'),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+_VIDEO_MIME_TYPES = {
+    '.webm': 'video/webm',
+    '.mp4': 'video/mp4',
+    '.m4v': 'video/mp4',
+    '.mov': 'video/quicktime',
+    '.ogv': 'video/ogg',
+    '.ogg': 'video/ogg',
+}
+
+
+def _video_mime_type(video_url: str | None) -> str:
+    """Pick the <source type> from the media file extension (Task 5 writes .webm)."""
+    path = urlparse(video_url or '').path
+    suffix = Path(path).suffix.lower()
+    # Default to video/mp4 for unknown extensions: an empty/incorrect type
+    # can make the native player show nothing.
+    return _VIDEO_MIME_TYPES.get(suffix, 'video/mp4')
 
 
 def connect(retries=1, delay=2.0):
@@ -302,6 +358,220 @@ def get_video_url():
 @app.route('/media/<path:filename>', methods=['GET'])
 def serve_media(filename):
     return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
+
+
+WATCH_PAGE_TEMPLATE = '''<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ company_name }} — video</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #141414;
+      color: #f2f2f2;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    main { width: min(94vw, 640px); padding: 24px 0; }
+    h1 { margin: 0 0 14px; font-size: 1.05rem; font-weight: 500; color: #d8d8d8; }
+    video {
+      display: block;
+      width: 100%;
+      height: auto;
+      aspect-ratio: 16 / 9;
+      background: #000;
+      border-radius: 8px;
+    }
+    #endscreen {
+      margin-top: 16px;
+      padding: 22px 16px;
+      text-align: center;
+      background: #1f1f1f;
+      border: 1px solid #333;
+      border-radius: 8px;
+    }
+    #endscreen a {
+      color: #8cc8ff;
+      font-size: 1.1rem;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    #endscreen a:hover,
+    #endscreen a:focus { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>{{ company_name }}</h1>
+    <video id="player" width="640" height="360" controls data-token="{{ link_token }}">
+      <source src="{{ video_url }}" type="{{ mime_type }}">
+      Your browser does not support HTML5 video.
+    </video>
+    <div id="endscreen" hidden>
+      <a href="https://demo.magento.qaddress.com" target="_blank" rel="noopener">Try our Demo Shop</a>
+    </div>
+  </main>
+  <script>
+  (function () {
+    'use strict';
+
+    var video = document.getElementById('player');
+    var endscreen = document.getElementById('endscreen');
+    var token = video ? (video.getAttribute('data-token') || '') : '';
+    var watched = 0;
+    var lastTs = null;
+
+    function startTimer() {
+      if (video && !video.paused && !video.ended && !video.seeking && lastTs === null) {
+        lastTs = Date.now();
+      }
+    }
+
+    function stopTimer() {
+      if (lastTs !== null) {
+        watched += (Date.now() - lastTs) / 1000;
+        lastTs = null;
+      }
+    }
+
+    function report() {
+      stopTimer();
+      if (watched <= 0 || !token) return;
+
+      var payload = JSON.stringify({
+        token: token,
+        seconds: Math.round(watched * 10) / 10
+      });
+      var sent = false;
+      if (navigator.sendBeacon) {
+        try {
+          sent = navigator.sendBeacon(
+            '/watch_progress',
+            new Blob([payload], { type: 'application/json' })
+          );
+        } catch (e) {
+          sent = false;
+        }
+      }
+      if (!sent && window.fetch) {
+        fetch('/watch_progress', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          keepalive: true
+        }).catch(function () {});
+      }
+    }
+
+    function showEndScreen() {
+      if (endscreen) endscreen.hidden = false;
+    }
+
+    if (video) {
+      video.addEventListener('play', startTimer);
+      video.addEventListener('playing', startTimer);
+      video.addEventListener('seeked', startTimer);
+      video.addEventListener('pause', stopTimer);
+      video.addEventListener('seeking', stopTimer);
+      video.addEventListener('waiting', stopTimer);
+      video.addEventListener('stalled', stopTimer);
+      video.addEventListener('ended', function () {
+        stopTimer();
+        report();
+        showEndScreen();
+      });
+    }
+
+    window.addEventListener('pagehide', report);
+    window.addEventListener('pageshow', startTimer);
+  })();
+  </script>
+</body>
+</html>
+'''
+
+
+@app.route('/watch', methods=['GET'])
+def watch():
+    """Shareable HTML5 player page resolved by an opaque link_token."""
+    token = (request.args.get('id') or '').strip()
+    if not token:
+        return 'missing id parameter', 400, {'Content-Type': 'text/plain; charset=utf-8'}
+
+    db = get_db()
+    with db.cursor() as cur:
+        cur.execute('''
+            SELECT c.id, c.company_name, v.video_url
+            FROM companies c
+            JOIN videos v ON v.company_name = c.company_name
+            WHERE c.link_token = %s
+        ''', (token,))
+        row = cur.fetchone()
+
+    if not row:
+        # Deliberately generic: do not reveal whether the token was wrong
+        # or the company simply has no video.
+        return 'link invalid or unknown', 404, {'Content-Type': 'text/plain; charset=utf-8'}
+
+    video_url = row['video_url']
+    return render_template_string(
+        WATCH_PAGE_TEMPLATE,
+        company_name=row['company_name'],
+        video_url=video_url,
+        mime_type=_video_mime_type(video_url),
+        link_token=token,
+    )
+
+
+@app.route('/watch_progress', methods=['POST'])
+def watch_progress():
+    """Record the longest actual watched time for a shareable link token."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'invalid JSON body'}), 400
+
+    token = data.get('token')
+    if not isinstance(token, str) or not token.strip():
+        return jsonify({'error': 'token is required'}), 400
+    token = token.strip()
+
+    raw_seconds = data.get('seconds')
+    if isinstance(raw_seconds, bool) or not isinstance(raw_seconds, (int, float)):
+        return jsonify({'error': 'seconds must be a finite non-negative number'}), 400
+    seconds = float(raw_seconds)
+    if not math.isfinite(seconds) or seconds < 0:
+        return jsonify({'error': 'seconds must be a finite non-negative number'}), 400
+    seconds = min(seconds, MAX_WATCH_SECONDS)
+
+    # Server-side threshold: views of 5 seconds or less are ignored.
+    if seconds <= MIN_COUNTED_WATCH_SECONDS:
+        return jsonify({'status': 'ignored'}), 200
+
+    seconds_int = int(round(seconds))
+
+    db = get_db()
+    with db.cursor() as cur:
+        cur.execute('''
+            UPDATE companies
+            SET video_opened = GREATEST(video_opened, %s),
+                updated_at = NOW()
+            WHERE link_token = %s
+            RETURNING video_opened
+        ''', (seconds_int, token))
+        row = cur.fetchone()
+
+    if not row:
+        db.rollback()
+        return jsonify({'error': 'link invalid or unknown'}), 404
+
+    db.commit()
+    return jsonify({'status': 'ok', 'video_opened': row['video_opened']}), 200
 
 
 def _serialize_company(row: dict) -> dict:

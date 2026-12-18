@@ -13,7 +13,8 @@ The project is a backend system designed for:
 4. **AI Browser Checkout Capture**: Driving independent Magento shop URLs with Playwright, Browser-Use 1.0.6, and DeepSeek to add a new cart item and screenshot an empty shipping form.
 
 ### Repository Layout
-- `web_service.py` — Flask application providing REST APIs and UI for CSV uploads, company querying, and video management.
+- `web_service.py` — Flask application providing REST APIs and UI for CSV uploads, company querying, and video management; also serves the Task 6 shareable player (`GET /watch?id=<token>`, `POST /watch_progress`).
+- `make_video_links.py` — Task 6 CLI: generates/stores `companies.link_token` (HMAC-SHA256 with `VIDEO_LINK_SECRET`) for companies with videos and prints `/watch?id=...` URLs (`--company`, `--base-url`, `--force`); idempotent without `--force`.
 - `impressum.py` — HTML parser, anchor-based token optimization ("Sandwich Cutting"), and DeepSeek Chat API client (JSON mode).
 - `enrich_companies.py` — CLI worker for batch-enriching companies stored in PostgreSQL.
 - `magento_cart_agent.py` — Task 4 Playwright/CDP + Browser-Use agent for Magento cart and checkout capture.
@@ -78,6 +79,7 @@ The project is a backend system designed for:
   - `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`
   - `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL` (default: `deepseek-chat`)
   - Task 4: `MAGENTO_LLM`, `MAGENTO_MODEL`, `MAGENTO_API_KEY`, `MAGENTO_PROXY`, `MAGENTO_USER_AGENT`
+  - Task 6: `VIDEO_LINK_SECRET` (required HMAC key, never hard-coded/committed), `VIDEO_BASE_URL`
   - `UPLOAD_DIR`, `MEDIA_DIR`
 - **Running Tests**:
   - Use `pytest` to execute tests: `python -m pytest` or `pytest tests/`.
@@ -123,6 +125,22 @@ python enrich_companies.py --limit 10
 # Re-run specific failure statuses
 python enrich_companies.py --status 1
 ```
+
+### Task 6 Shareable Video Links
+```bash
+# Generate/print links for all companies with videos (skips existing tokens)
+python make_video_links.py
+
+# One company, custom base URL, or rotate/regenerate all tokens
+python make_video_links.py --company "nutrimmun GmbH"
+python make_video_links.py --base-url http://localhost:8000
+python make_video_links.py --force
+
+# Verify /watch in a browser: http://localhost:8000/watch?id=<token>
+# video_opened stores the longest actual playback time (> 5 s) via GREATEST.
+```
+`companies.link_token TEXT UNIQUE` and `companies.video_opened INTEGER NOT NULL DEFAULT 0`
+are added idempotently by `schema.sql`; missing `id` → 400, unknown token → 404.
 
 ### Docker Commands
 ```bash
