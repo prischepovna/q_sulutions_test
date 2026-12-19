@@ -229,12 +229,16 @@ docker compose exec web python /app/make_video_links.py
   (`play`/`playing` start the timer; `pause`, `seeking`, `waiting`, `stalled`,
   `ended` stop it), reports on the video's `ended` event and on `pagehide`
   via `navigator.sendBeacon('/watch_progress', ...)` (fallback:
-  `fetch(..., {keepalive: true})`).
+  `fetch(..., {keepalive: true})`). On `ended` the accumulated counter is
+  reset so a replay in the same tab reports only the new view; the counter is
+  kept across pause/resume within one playback. Replaying also hides the end
+  screen until the video ends again.
 - `POST /watch_progress` accepts JSON `{"token": "...", "seconds": <float>}`.
-  Views of `<= 5` seconds return `200` and store nothing. Longer views update
-  `companies.video_opened = GREATEST(video_opened, seconds)` (longest view
-  wins), rounding seconds to the nearest integer; values above 24 h are
-  clamped. Unknown token → `404`.
+  Views of `<= 5` seconds return `200` and store nothing (the token is still
+  checked, so an unknown token returns `404` for short views too). Longer
+  views update `companies.video_opened = GREATEST(video_opened, seconds)`
+  (longest view wins), rounding seconds to the nearest integer on the server
+  after the threshold check; values above 24 h are clamped.
 - On `ended` the hidden `#endscreen` block is shown: "Try our Demo Shop"
   linking to https://demo.magento.qaddress.com (`target="_blank"`,
   `rel="noopener"`); there is no auto-navigation or autoplay.

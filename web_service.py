@@ -446,7 +446,7 @@ WATCH_PAGE_TEMPLATE = '''<!doctype html>
 
       var payload = JSON.stringify({
         token: token,
-        seconds: Math.round(watched * 10) / 10
+        seconds: watched
       });
       var sent = false;
       if (navigator.sendBeacon) {
@@ -474,7 +474,12 @@ WATCH_PAGE_TEMPLATE = '''<!doctype html>
     }
 
     if (video) {
-      video.addEventListener('play', startTimer);
+      video.addEventListener('play', function () {
+        if (endscreen) {
+          endscreen.hidden = true;
+        }
+        startTimer();
+      });
       video.addEventListener('playing', startTimer);
       video.addEventListener('seeked', startTimer);
       video.addEventListener('pause', stopTimer);
@@ -484,6 +489,8 @@ WATCH_PAGE_TEMPLATE = '''<!doctype html>
       video.addEventListener('ended', function () {
         stopTimer();
         report();
+        watched = 0;
+        lastTs = null;
         showEndScreen();
       });
     }
@@ -549,8 +556,17 @@ def watch_progress():
         return jsonify({'error': 'seconds must be a finite non-negative number'}), 400
     seconds = min(seconds, MAX_WATCH_SECONDS)
 
-    # Server-side threshold: views of 5 seconds or less are ignored.
+    # Server-side threshold: views of 5 seconds or less are ignored, but an
+    # unknown token must still be reported as 404 (not silently accepted).
     if seconds <= MIN_COUNTED_WATCH_SECONDS:
+        db = get_db()
+        with db.cursor() as cur:
+            cur.execute(
+                'SELECT 1 FROM companies WHERE link_token = %s',
+                (token,),
+            )
+            if cur.fetchone() is None:
+                return jsonify({'error': 'link invalid or unknown'}), 404
         return jsonify({'status': 'ignored'}), 200
 
     seconds_int = int(round(seconds))

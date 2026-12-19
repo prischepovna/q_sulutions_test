@@ -1,13 +1,16 @@
 import hashlib
 import hmac
-import math
 import os
 import sys
+import threading
+import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 flask = pytest.importorskip("flask")
+from werkzeug.serving import make_server
 
 if 'psycopg2' not in sys.modules:
     mock_psycopg2 = MagicMock()
@@ -42,6 +45,7 @@ class FakeWatchDB:
     """Small in-memory stand-in for companies/videos used by /watch routes."""
 
     def __init__(self):
+        self.lock = threading.RLock()
         self.companies = [
             {"id": 123, "company_name": "AcmeCorp", "link_token": TEST_TOKEN,
              "video_url": "http://localhost/media/AcmeCorp.webm", "video_opened": 0},
@@ -52,14 +56,24 @@ class FakeWatchDB:
         self.rollbacks = 0
         self.executed = []
 
+    def reset(self):
+        with self.lock:
+            for company in self.companies:
+                company["video_opened"] = 0
+            self.commits = 0
+            self.rollbacks = 0
+            self.executed = []
+
     def cursor(self):
         return FakeWatchCursor(self)
 
     def commit(self):
-        self.commits += 1
+        with self.lock:
+            self.commits += 1
 
     def rollback(self):
-        self.rollbacks += 1
+        with self.lock:
+            self.rollbacks += 1
 
 
 class FakeWatchCursor:
@@ -74,25 +88,30 @@ class FakeWatchCursor:
         return False
 
     def execute(self, sql, params=None):
-        self.db.executed.append((sql, params))
-        self._row = None
-        if "JOIN videos" in sql:
-            token = params[0]
-            for c in self.db.companies:
-                if c["link_token"] == token and c["video_url"]:
-                    self._row = {
-                        "id": c["id"],
-                        "company_name": c["company_name"],
-                        "video_url": c["video_url"],
-                    }
-                    break
-        elif "GREATEST(video_opened" in sql:
-            seconds, token = params
-            for c in self.db.companies:
-                if c["link_token"] == token:
-                    c["video_opened"] = max(c["video_opened"], int(seconds))
-                    self._row = {"video_opened": c["video_opened"]}
-                    break
+        with self.db.lock:
+            self.db.executed.append((sql, params))
+            self._row = None
+            if "JOIN videos" in sql:
+                token = params[0]
+                for c in self.db.companies:
+                    if c["link_token"] == token and c["video_url"]:
+                        self._row = {
+                            "id": c["id"],
+                            "company_name": c["company_name"],
+                            "video_url": c["video_url"],
+                        }
+                        break
+            elif "GREATEST(video_opened" in sql:
+                seconds, token = params
+                for c in self.db.companies:
+                    if c["link_token"] == token:
+                        c["video_opened"] = max(c["video_opened"], int(seconds))
+                        self._row = {"video_opened": c["video_opened"]}
+                        break
+            elif "SELECT 1 FROM companies" in sql:
+                token = params[0]
+                if any(c["link_token"] == token for c in self.db.companies):
+                    self._row = {"?column?": 1}
 
     def fetchone(self):
         return self._row
@@ -232,12 +251,42 @@ def test_watch_progress_short_view_is_ignored(mock_get_db, client):
 
     res = client.post('/watch_progress', json={'token': TEST_TOKEN, 'seconds': 3})
     assert res.status_code == 200
-    assert fake_db.executed == []
+    assert res.get_json()['status'] == 'ignored'
     assert fake_db.companies[0]["video_opened"] == 0
 
     res_five = client.post('/watch_progress', json={'token': TEST_TOKEN, 'seconds': 5})
     assert res_five.status_code == 200
-    assert fake_db.executed == []
+    assert res_five.get_json()['status'] == 'ignored'
+    assert fake_db.companies[0]["video_opened"] == 0
+
+    # Short views only verify that the token exists and never UPDATE the row.
+    selects = [(sql, params) for sql, params in fake_db.executed
+               if 'SELECT 1 FROM companies' in sql]
+    assert len(selects) == 2
+    assert all(params == (TEST_TOKEN,) for _, params in selects)
+    assert all('GREATEST' not in sql for sql, _ in fake_db.executed)
+    assert fake_db.commits == 0
+
+
+@patch('web_service.get_db')
+def test_watch_progress_unknown_token_short_view(mock_get_db, client):
+    fake_db = FakeWatchDB()
+    mock_get_db.return_value = fake_db
+
+    for seconds in (3, 5):
+        res = client.post(
+            '/watch_progress',
+            json={'token': 'unknown-token', 'seconds': seconds},
+        )
+        assert res.status_code == 404
+        assert res.get_json()['error'] == 'link invalid or unknown'
+
+    assert fake_db.companies[0]["video_opened"] == 0
+    assert fake_db.commits == 0
+    selects = [(sql, params) for sql, params in fake_db.executed
+               if 'SELECT 1 FROM companies' in sql]
+    assert len(selects) == 2
+    assert all(params == ('unknown-token',) for _, params in selects)
 
 
 @patch('web_service.get_db')
@@ -478,3 +527,207 @@ def test_make_video_links_base_url_default_constant():
     )
     assert args.force is False
     assert args.company is None
+
+
+# ---------------------------------------------------------------------------
+# Player JavaScript behaviour (Playwright against the real Task 6 page)
+# ---------------------------------------------------------------------------
+
+SAMPLE_VIDEO = (
+    Path(__file__).resolve().parent.parent
+    / 'address_videos'
+    / 'nutrimmun_GmbH_sample.webm'
+)
+
+
+def _is_progress_sql(sql):
+    return ('SELECT 1 FROM companies' in sql) or ('GREATEST(video_opened' in sql)
+
+
+def _wait_progress_requests(db, count, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with db.lock:
+            progress = [entry for entry in db.executed
+                        if _is_progress_sql(entry[0])]
+        if len(progress) >= count:
+            return
+        time.sleep(0.05)
+    raise AssertionError(
+        f'expected {count} /watch_progress requests, got {len(progress)}'
+    )
+
+
+def _start_playback(page):
+    page.evaluate(
+        """() => {
+            const v = document.getElementById('player');
+            v.muted = true;
+            return v.play();
+        }"""
+    )
+
+
+def _seek_near_end_and_finish(page):
+    page.evaluate(
+        """() => {
+            const v = document.getElementById('player');
+            v.muted = true;
+            v.currentTime = Math.max(0, v.duration - 0.35);
+            return v.play();
+        }"""
+    )
+    page.wait_for_function(
+        "() => document.getElementById('player').ended === true",
+        timeout=10000,
+    )
+
+
+@pytest.fixture(scope='module')
+def watch_browser():
+    playwright_api = pytest.importorskip('playwright.sync_api')
+    if not SAMPLE_VIDEO.is_file():
+        pytest.skip('Task 5 sample video is not available for the player test')
+
+    fake_db = FakeWatchDB()
+    old_upload_folder = web_service.app.config['UPLOAD_FOLDER']
+    web_service.app.config['UPLOAD_FOLDER'] = str(SAMPLE_VIDEO.parent)
+    server = make_server('127.0.0.1', 0, web_service.app, threaded=True)
+    port = server.server_port
+    fake_db.companies[0]['video_url'] = (
+        f'http://127.0.0.1:{port}/media/{SAMPLE_VIDEO.name}'
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    with patch('web_service.get_db', return_value=fake_db):
+        thread.start()
+        try:
+            with playwright_api.sync_playwright() as p:
+                try:
+                    browser = p.chromium.launch(headless=True)
+                except Exception as exc:
+                    pytest.skip(f'Chromium is not available for Playwright: {exc}')
+                try:
+                    yield {
+                        'browser': browser,
+                        'db': fake_db,
+                        'watch_url': f'http://127.0.0.1:{port}/watch?id={TEST_TOKEN}',
+                    }
+                finally:
+                    browser.close()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            web_service.app.config['UPLOAD_FOLDER'] = old_upload_folder
+
+
+@pytest.fixture
+def watch_page(watch_browser):
+    db = watch_browser['db']
+    db.reset()
+    context = watch_browser['browser'].new_context()
+    page = context.new_page()
+    page_errors = []
+    page.on('pageerror', lambda exc: page_errors.append(str(exc)))
+    page.goto(watch_browser['watch_url'], wait_until='load')
+    page.wait_for_function(
+        """() => {
+            const v = document.getElementById('player');
+            return v && v.readyState >= 1 && isFinite(v.duration) && v.duration > 0;
+        }""",
+        timeout=15000,
+    )
+    try:
+        yield {'page': page, 'db': db}
+    finally:
+        context.close()
+    assert page_errors == [], page_errors
+
+
+def test_endscreen_hidden_on_replay(watch_page):
+    page = watch_page['page']
+    db = watch_page['db']
+    assert page.evaluate("() => document.getElementById('endscreen').hidden") is True
+
+    _seek_near_end_and_finish(page)
+    page.wait_for_selector('#endscreen:not([hidden])', timeout=5000)
+    assert 'Try our Demo Shop' in page.inner_text('#endscreen')
+    _wait_progress_requests(db, 1)
+
+    # Replaying the video must hide the end screen again.
+    _start_playback(page)
+    page.wait_for_function(
+        "() => document.getElementById('endscreen').hidden === true",
+        timeout=5000,
+    )
+    assert page.evaluate("() => document.getElementById('player').ended") is False
+
+    _seek_near_end_and_finish(page)
+    page.wait_for_selector('#endscreen:not([hidden])', timeout=5000)
+    _wait_progress_requests(db, 2)
+
+
+def test_repeated_short_views_are_ignored(watch_page):
+    page = watch_page['page']
+    db = watch_page['db']
+
+    # First view: ~3 s of actual playback, then the video finishes.
+    _start_playback(page)
+    page.wait_for_timeout(3000)
+    _seek_near_end_and_finish(page)
+    _wait_progress_requests(db, 1)
+    assert db.companies[0]['video_opened'] == 0
+
+    # Replay in the same tab: another ~3 s must not combine into > 5 s.
+    _start_playback(page)
+    page.wait_for_timeout(3000)
+    _seek_near_end_and_finish(page)
+    _wait_progress_requests(db, 2)
+    assert db.companies[0]['video_opened'] == 0
+
+
+def test_pause_resume_preserves_watch_time(watch_page):
+    page = watch_page['page']
+    db = watch_page['db']
+
+    _start_playback(page)
+    page.wait_for_timeout(4000)
+    page.evaluate("() => document.getElementById('player').pause()")
+    paused_at = page.evaluate("() => document.getElementById('player').currentTime")
+    page.wait_for_timeout(2500)
+    after_pause = page.evaluate("() => document.getElementById('player').currentTime")
+    assert abs(after_pause - paused_at) < 0.05
+
+    # Resume: the ~4 s watched before the pause must be preserved, while
+    # the 2.5 s pause itself must not be added.
+    _start_playback(page)
+    page.wait_for_timeout(4000)
+    _seek_near_end_and_finish(page)
+    _wait_progress_requests(db, 1)
+
+    opened = db.companies[0]['video_opened']
+    assert 7 <= opened <= 9, opened
+
+
+def test_replay_does_not_accumulate_watch_time(watch_page):
+    page = watch_page['page']
+    db = watch_page['db']
+
+    # First view: ~6 s + tail -> one report of ~6.4 s.
+    _start_playback(page)
+    page.wait_for_timeout(6000)
+    _seek_near_end_and_finish(page)
+    _wait_progress_requests(db, 1)
+    first_opened = db.companies[0]['video_opened']
+    assert 5 <= first_opened <= 8, first_opened
+
+    # Second view in the same tab: report only the new ~6 s view; the
+    # server keeps the longest single view, not the sum (~13 s).
+    _start_playback(page)
+    page.wait_for_timeout(6000)
+    _seek_near_end_and_finish(page)
+    _wait_progress_requests(db, 2)
+    second_opened = db.companies[0]['video_opened']
+    assert second_opened >= first_opened
+    assert second_opened <= 8, (
+        f'replay accumulated watch time: {first_opened} -> {second_opened}'
+    )
