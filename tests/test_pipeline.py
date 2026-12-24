@@ -554,6 +554,25 @@ def test_failure_isolation_and_downstream_blocked_not_failed():
     assert db.states[(1, 'link')]['detail'] == {'reason': 'blocked'}
 
 
+def test_no_website_company_reports_link_as_blocked_not_skipped():
+    db = FakePipelineDB([make_row(1, 'NoSite', status=5)])
+    adapters = {
+        stage: FakeAdapter(stage, handler=lambda c: (_ for _ in ()).throw(
+            AssertionError('no stage must run')))
+        for stage in pl.STAGES
+    }
+    report = rp.execute_pipeline(db, adapters, log=lambda _msg: None)
+
+    entry = report['companies'][0]
+    assert entry['stages'] == {
+        'enrich': 'skipped', 'record': 'skipped', 'link': 'blocked',
+    }
+    assert report['summary']['link']['blocked'] == 1
+    assert report['summary']['link']['skipped'] == 0
+    assert db.states[(1, 'link')]['status'] == 'skipped'
+    assert db.states[(1, 'link')]['detail'] == {'reason': 'blocked'}
+
+
 def test_stop_on_first_aborts_batch():
     db = FakePipelineDB([make_row(1, 'First'), make_row(2, 'Second')])
 
@@ -873,7 +892,14 @@ def test_record_adapter_verifies_video_row(monkeypatch):
     assert failed.status == 'failed'
     assert failed.detail['retryable'] is False
     assert any(part.endswith('capture_address_video.py') for part in calls[0])
-    assert calls[0][-2:] == ['--company', 'ACME GmbH']
+    assert '--company' in calls[0]
+    assert calls[0][calls[0].index('--company') + 1] == 'ACME GmbH'
+
+    # Optional --output plumbing keeps the tracked Task 5 sample JSON
+    # (address_video_results.json) untouched by pipeline runs.
+    adapter_with_output = rp.RecordAdapter(db, output='/tmp/pipeline_capture.json')
+    cmd = adapter_with_output.build_command(company)
+    assert cmd[-2:] == ['--output', '/tmp/pipeline_capture.json']
 
     db.update_company(1, video_url='http://localhost:8000/media/ACME_GmbH.webm')
     done = adapter.run(company)

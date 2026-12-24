@@ -410,6 +410,9 @@ companies.csv           Sample CSV file with company websites
 input.csv               Sample CSV input
 web_service.py          Flask app with CSV upload, company queries, video endpoints, /watch and /watch_progress
 make_video_links.py     Task 6 CLI: generates, stores, and prints shareable /watch?id=... links
+pipeline.py             Task 7 pure stage model, gate predicates and per-company planner
+run_pipeline.py         Task 7 orchestrator: enrich -> record -> link, state persistence and report
+pipeline_report.json    Sample Task 7 report from a real run (generated/overwritten by run_pipeline.py)
 impressum.py            Impressum link discovery, HTML cleanup, token optimization, DeepSeek client
 enrich_companies.py     CLI runner to enrich pending companies from PostgreSQL
 magento_cart_agent.py   Task 4 Browser-Use + Playwright/CDP Magento checkout agent

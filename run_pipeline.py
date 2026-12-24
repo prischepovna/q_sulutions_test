@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -313,15 +314,24 @@ def _run_tool(cmd: list[str]) -> dict:
         proc = subprocess.run(
             cmd, cwd=BASE_DIR, capture_output=True, text=True, check=True,
         )
-        return {'returncode': proc.returncode, 'stderr': proc.stderr or '', 'error': None}
+        return {
+            'returncode': proc.returncode,
+            'stdout': proc.stdout or '',
+            'stderr': proc.stderr or '',
+            'error': None,
+        }
     except subprocess.CalledProcessError as exc:
         return {
             'returncode': exc.returncode,
+            'stdout': exc.stdout or '',
             'stderr': exc.stderr or '',
             'error': f'CalledProcessError({exc.returncode})',
         }
     except Exception as exc:  # OSError, TimeoutExpired, patched failures, ...
-        return {'returncode': None, 'stderr': '', 'error': f'{type(exc).__name__}: {exc}'}
+        return {
+            'returncode': None, 'stdout': '', 'stderr': '',
+            'error': f'{type(exc).__name__}: {exc}',
+        }
 
 
 def _tool_failure_detail(tool: Mapping) -> dict:
@@ -332,6 +342,8 @@ def _tool_failure_detail(tool: Mapping) -> dict:
         detail['tool_error'] = str(tool['error'])
     if tool.get('stderr'):
         detail['stderr'] = _tail(str(tool['stderr']))
+    if tool.get('stdout'):
+        detail['stdout'] = _tail(str(tool['stdout']))
     return detail
 
 
@@ -367,13 +379,18 @@ class EnrichAdapter:
 class RecordAdapter:
     stage = pl.RECORD
 
-    def __init__(self, db: Any, python: str = sys.executable, script: str = RECORD_SCRIPT):
+    def __init__(self, db: Any, python: str = sys.executable,
+                 script: str = RECORD_SCRIPT, output: str | None = None):
         self.db = db
         self.python = python
         self.script = script
+        self.output = output
 
     def build_command(self, company: Mapping) -> list[str]:
-        return [self.python, self.script, '--company', str(company['company_name'])]
+        cmd = [self.python, self.script, '--company', str(company['company_name'])]
+        if self.output:
+            cmd.extend(['--output', self.output])
+        return cmd
 
     def run(self, company: Mapping) -> pl.StageResult:
         tool = _run_tool(self.build_command(company))
@@ -681,7 +698,8 @@ def execute_pipeline(
                     else:
                         db.mark_state(cid, stage, 'skipped', error=None,
                                       detail={'reason': planned.reason})
-                        rendered = 'skipped'
+                        rendered = ('blocked' if planned.reason == 'blocked'
+                                    else 'skipped')
                     entry['stages'][stage] = rendered
                     pl.count_report_status(summary, stage, rendered)
                     log(f'[{name}] {stage}: {rendered} ({planned.reason})')
@@ -780,9 +798,14 @@ def main(argv: list[str] | None = None) -> int:
     base_url = (os.environ.get('VIDEO_BASE_URL') or DEFAULT_BASE_URL).rstrip('/')
     link_force = bool(args.force or args.force_stage == pl.LINK)
 
+    safe_report = Path(args.output).stem.replace(' ', '_') or 'pipeline'
+    capture_output = os.path.join(
+        tempfile.gettempdir(),
+        f'{safe_report}_capture_results.json',
+    )
     adapters = {
         pl.ENRICH: EnrichAdapter(db),
-        pl.RECORD: RecordAdapter(db),
+        pl.RECORD: RecordAdapter(db, output=capture_output),
         pl.LINK: LinkAdapter(db, base_url=base_url, force=link_force),
     }
 

@@ -1,0 +1,37 @@
+{
+  "run_id": 8,
+  "status": "completed",
+  "total": 1,
+  "summary": {
+    "enrich": {
+      "done": 0,
+      "skipped": 1,
+      "failed": 0,
+      "blocked": 0
+    },
+    "record": {
+      "done": 0,
+      "skipped": 1,
+      "failed": 0,
+      "blocked": 0
+    },
+    "link": {
+      "done": 1,
+      "skipped": 0,
+      "failed": 0,
+      "blocked": 0
+    }
+  },
+  "companies": [
+    {
+      "company_name": "nutrimmun GmbH",
+      "stages": {
+        "enrich": "skipped",
+        "record": "skipped",
+        "link": "done"
+      },
+      "video_url": "http://localhost:8010/media/nutrimmun_GmbH.webm",
+      "watch_url": "http://localhost:8000/watch?id=a26a7bb694fb53c3d11ba855f95fe0e73e524cb8a5b63a47997f0f012b60d995"
+    }
+  ]
+}
