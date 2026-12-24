@@ -78,6 +78,27 @@ SCHEMA_FALLBACK_SQL = '''
     ALTER TABLE companies ADD COLUMN IF NOT EXISTS video_opened INTEGER NOT NULL DEFAULT 0;
     CREATE INDEX IF NOT EXISTS idx_companies_status ON companies(status);
     CREATE INDEX IF NOT EXISTS idx_companies_name ON companies(company_name);
+
+    CREATE TABLE IF NOT EXISTS pipeline_state (
+        id          SERIAL PRIMARY KEY,
+        company_id  INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        stage       TEXT    NOT NULL CHECK (stage IN ('enrich','record','link')),
+        status      TEXT    NOT NULL CHECK (status IN ('pending','running','done','skipped','failed')),
+        started_at  TIMESTAMPTZ,
+        finished_at TIMESTAMPTZ,
+        error       TEXT,
+        detail      JSONB,
+        UNIQUE (company_id, stage)
+    );
+
+    CREATE TABLE IF NOT EXISTS pipeline_runs (
+        id          SERIAL PRIMARY KEY,
+        started_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        finished_at TIMESTAMPTZ,
+        status      TEXT,
+        total       INTEGER,
+        summary     JSONB
+    );
 '''
 
 SCHEMA_FILE = os.path.join(BASE_DIR, 'schema.sql')

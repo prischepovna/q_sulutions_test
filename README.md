@@ -254,6 +254,117 @@ ALTER TABLE companies ADD COLUMN IF NOT EXISTS video_opened INTEGER NOT NULL DEF
 
 ---
 
+## Task 7 · End-to-end pipeline (`run_pipeline.py`)
+
+Drives every selected company through **enrich → record → link** by invoking
+the existing Task 3/5/6 tools via `--company` (`enrich_companies.py`,
+`capture_address_video.py`, `make_video_links.py`) and verifies every stage by
+re-reading PostgreSQL (the child exit code is never trusted as the verdict).
+The pipeline is idempotent, resumable and fault-tolerant; state is persisted
+per company/stage in `pipeline_state` and summarized in `pipeline_runs` plus
+`pipeline_report.json`.
+
+### 1. Run
+
+```powershell
+# Read-only plan: no browser, no DeepSeek, no DB writes
+python run_pipeline.py --dry-run
+
+# Full batch (record needs the headed browser, run from the host venv)
+python run_pipeline.py
+
+# One company / limited batch
+python run_pipeline.py --company "nutrimmun GmbH"
+python run_pipeline.py --limit 2
+
+# Stage selection and forcing
+python run_pipeline.py --stages enrich,record,link
+python run_pipeline.py --from-stage record
+python run_pipeline.py --force
+python run_pipeline.py --force-stage record
+
+# Retries/workers/output (or PIPELINE_RETRIES / PIPELINE_WORKERS / PIPELINE_OUTPUT)
+python run_pipeline.py --workers 2 --retries 2 --output pipeline_report.json
+python run_pipeline.py --stop-on-first
+python run_pipeline.py --env-file .env
+```
+
+- `--workers N` parallelizes **only enrich** (ThreadPoolExecutor, one
+  PostgreSQL connection per thread). `record` and `link` are always serial —
+  two headed Chromium/extension profiles would fight over the same profile.
+- `--retries N` re-attempts a failed stage up to N times with backoff 2s, 4s, …
+  **only for transient failures**: enrich `companies.status = 4` (ERROR).
+  Deterministic outcomes 1/2/3/5 are not retried. Default 1.
+- `--force` re-runs every stage of selected companies; `--force-stage X`
+  re-runs only that stage (for `link` the adapter passes `--force` to
+  `make_video_links.py`; for `record`, Task 5's tool is idempotent and keeps
+  an existing uploaded video).
+- `companies.status` keeps its Task 3 enrichment meaning; orchestration state
+  lives only in `pipeline_state`.
+
+### 2. State machine and resume
+
+Each `(company_id, stage)` is in `pending → running → done | failed | skipped`
+(`pipeline_state` has `UNIQUE (company_id, stage)` and `detail JSONB`).
+`done` and ordinary `skipped` rows are terminal and never re-run without
+`--force`; `failed` is terminal for the current run and retried on the next
+invocation. A stage skipped because its predecessor failed is stored as
+`skipped` with `detail.reason = "blocked"` and reported as **blocked**, not
+failed; it is retried automatically once the upstream stage succeeds. Stale
+`running` rows from a crash/Ctrl-C are reset to `pending` at startup, so
+re-running resumes exactly where it stopped.
+
+Gates are pure functions of the live DB row (`pipeline.py`): enrich is due
+when `status != 0` or any of postcode/city/street/house_no is blank; record is
+due when no `videos.video_url` exists; link is due when a video exists and
+`link_token` is NULL. `status = 5` (NO_WEBSITE) skips enrich/record with
+`no_website` and blocks link. When an address is complete and no video exists,
+enrich is skipped and only record + link run.
+
+### 3. Report (`pipeline_report.json`)
+
+```json
+{
+  "run_id": 7,
+  "status": "completed",
+  "total": 12,
+  "summary": {
+    "enrich": {"done": 3, "skipped": 8, "failed": 1, "blocked": 0},
+    "record": {"done": 3, "skipped": 8, "failed": 0, "blocked": 1},
+    "link":   {"done": 3, "skipped": 9, "failed": 0, "blocked": 0}
+  },
+  "companies": [
+    {
+      "company_name": "ACME GmbH",
+      "stages": {"enrich": "skipped", "record": "done", "link": "done"},
+      "video_url": "http://localhost:8000/media/ACME_GmbH.webm",
+      "watch_url": "http://localhost:8000/watch?id=6f9c2f1a3b…"
+    },
+    {
+      "company_name": "Broken GmbH",
+      "stages": {"enrich": "failed", "record": "blocked", "link": "blocked"},
+      "error": "transport/API error"
+    }
+  ]
+}
+```
+
+`done`, `skipped`, `failed` and `blocked` are distinct counts. The same
+summary object is stored in `pipeline_runs.summary`. `--dry-run` writes a
+report with `run_id: null`, `status: "dry-run"` and a per-company `plan` list
+(`pending` marks stages that would run) and performs no DB writes.
+Exit code: `0` when no stage failed, `1` when any stage failed or the run was
+aborted with `--stop-on-first`, `2` on config/DB errors, `130` on Ctrl-C.
+
+### 4. Schema
+
+`schema.sql` adds idempotently `pipeline_state` (`company_id`, `stage`,
+`status`, timestamps, `error`, `detail JSONB`, `UNIQUE (company_id, stage)`)
+and `pipeline_runs` (`started_at`, `finished_at`, `status`, `total`,
+`summary JSONB`).
+
+---
+
 ## Task 3 Features: Impressum & Imprint Extraction with DeepSeek
 
 ### 1. Token Optimization ("Sandwich Cutting")

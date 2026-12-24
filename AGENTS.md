@@ -15,6 +15,8 @@ The project is a backend system designed for:
 ### Repository Layout
 - `web_service.py` — Flask application providing REST APIs and UI for CSV uploads, company querying, and video management; also serves the Task 6 shareable player (`GET /watch?id=<token>`, `POST /watch_progress`).
 - `make_video_links.py` — Task 6 CLI: generates/stores `companies.link_token` (HMAC-SHA256 with `VIDEO_LINK_SECRET`) for companies with videos and prints `/watch?id=...` URLs (`--company`, `--base-url`, `--force`); idempotent without `--force`.
+- `pipeline.py` — Task 7 pure stage model, DB-row gate predicates and per-company planner (`plan_stages`, `StageResult`).
+- `run_pipeline.py` — Task 7 orchestrator: enrich → record → link via `--company` subprocesses, verifies each stage by re-reading the DB, persists `pipeline_state`/`pipeline_runs` and writes `pipeline_report.json`.
 - `impressum.py` — HTML parser, anchor-based token optimization ("Sandwich Cutting"), and DeepSeek Chat API client (JSON mode).
 - `enrich_companies.py` — CLI worker for batch-enriching companies stored in PostgreSQL.
 - `magento_cart_agent.py` — Task 4 Playwright/CDP + Browser-Use agent for Magento cart and checkout capture.
@@ -80,6 +82,7 @@ The project is a backend system designed for:
   - `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL` (default: `deepseek-chat`)
   - Task 4: `MAGENTO_LLM`, `MAGENTO_MODEL`, `MAGENTO_API_KEY`, `MAGENTO_PROXY`, `MAGENTO_USER_AGENT`
   - Task 6: `VIDEO_LINK_SECRET` (required HMAC key, never hard-coded/committed), `VIDEO_BASE_URL`
+  - Task 7: optional `PIPELINE_WORKERS`, `PIPELINE_RETRIES`, `PIPELINE_OUTPUT` mirrors of CLI flags
   - `UPLOAD_DIR`, `MEDIA_DIR`
 - **Running Tests**:
   - Use `pytest` to execute tests: `python -m pytest` or `pytest tests/`.
@@ -141,6 +144,27 @@ python make_video_links.py --force
 ```
 `companies.link_token TEXT UNIQUE` and `companies.video_opened INTEGER NOT NULL DEFAULT 0`
 are added idempotently by `schema.sql`; missing `id` → 400, unknown token → 404.
+
+### Task 7 End-to-end Pipeline
+```bash
+# Read-only per-company stage plan (no browser/DeepSeek/DB writes)
+python run_pipeline.py --dry-run
+
+# Full batch or one company; workers parallelize only enrich, record/link stay serial
+python run_pipeline.py
+python run_pipeline.py --company "nutrimmun GmbH" --limit 2
+python run_pipeline.py --workers 2 --retries 2
+
+# Stage selection / forcing / stop-on-first / output
+python run_pipeline.py --from-stage record
+python run_pipeline.py --force-stage link
+python run_pipeline.py --stop-on-first --output pipeline_report.json
+```
+State: `pipeline_state` per (company_id, stage) UNIQUE; `pipeline_runs.summary` = report summary.
+Gates (`pipeline.py`): enrich due if status != 0 or address incomplete; record due if no video_url;
+link due if video exists and link_token NULL. Blocked downstream is stored as skipped with
+`detail.reason='blocked'` and reported as `blocked`, not failed. `status=5` skips enrich/record.
+Adapters invoke the Task 3/5/6 tools via `--company` and confirm outcomes by re-reading the DB.
 
 ### Docker Commands
 ```bash
