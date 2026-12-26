@@ -296,9 +296,18 @@ python run_pipeline.py --env-file .env
   **only for transient failures**: enrich `companies.status = 4` (ERROR).
   Deterministic outcomes 1/2/3/5 are not retried. Default 1.
 - `--force` re-runs every stage of selected companies; `--force-stage X`
-  re-runs only that stage (for `link` the adapter passes `--force` to
-  `make_video_links.py`; for `record`, Task 5's tool is idempotent and keeps
-  an existing uploaded video).
+  re-runs only that stage. Changed output puts dependent stages back in
+  the plan for the next run. For `link` the adapter passes `--force` to
+  `make_video_links.py`. For `record`, only the recorder subprocess uses
+  the empty `pipeline_record.videos` view from `schema.sql` via PostgreSQL
+  `search_path`. Viewers and the upload service continue using the original
+  table. The adapter checks the video URL and update time after upload.
+  Rebuild the web service with `docker compose up --build -d` to install
+  the view on existing databases before using forced recording.
+- After Task 3 succeeds, the pipeline fills missing address columns from
+  `raw_json.postal_address` and checks all four fields again.
+- `--stop-on-first` disables advance scheduling of enrichment jobs and
+  records blocked stages before stopping the batch.
 - `companies.status` keeps its Task 3 enrichment meaning; orchestration state
   lives only in `pipeline_state`.
 
@@ -312,7 +321,9 @@ invocation. A stage skipped because its predecessor failed is stored as
 `skipped` with `detail.reason = "blocked"` and reported as **blocked**, not
 failed; it is retried automatically once the upstream stage succeeds. Stale
 `running` rows from a crash/Ctrl-C are reset to `pending` at startup, so
-re-running resumes exactly where it stopped.
+re-running resumes exactly where it stopped. A link without a video is
+blocked until an upload becomes available. Already finished stages retain
+their saved state and count as `skipped` in the current run's report.
 
 Gates are pure functions of the live DB row (`pipeline.py`): enrich is due
 when `status != 0` or any of postcode/city/street/house_no is blank; record is
@@ -322,6 +333,12 @@ due when no `videos.video_url` exists; link is due when a video exists and
 enrich is skipped and only record + link run.
 
 ### 3. Report (`pipeline_report.json`)
+
+The committed report comes from an end-to-end run against a local test
+shop with simulated checkout suggestions. The video and watch URLs belong
+to that isolated database. Run the pipeline to generate your own URLs.
+
+Example of a mixed batch:
 
 ```json
 {

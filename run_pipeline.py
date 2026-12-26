@@ -175,7 +175,8 @@ class PostgresDB:
             cur.execute('''
                 SELECT c.id, c.company_name, c.status,
                        c.postcode, c.city, c.street, c.house_no,
-                       c.link_token, v.video_url
+                       c.link_token, c.updated_at AS company_updated_at,
+                       v.video_url, v.updated_at AS video_updated_at
                 FROM companies c
                 LEFT JOIN videos v ON v.company_name = c.company_name
                 WHERE (%s IS NULL OR c.company_name = %s)
@@ -192,7 +193,8 @@ class PostgresDB:
             cur.execute('''
                 SELECT c.id, c.company_name, c.status,
                        c.postcode, c.city, c.street, c.house_no,
-                       c.link_token, v.video_url
+                       c.link_token, c.updated_at AS company_updated_at,
+                       v.video_url, v.updated_at AS video_updated_at
                 FROM companies c
                 LEFT JOIN videos v ON v.company_name = c.company_name
                 WHERE c.id = %s
@@ -200,6 +202,20 @@ class PostgresDB:
             row = cur.fetchone()
         conn.commit()
         return dict(row) if row else None
+
+    def fill_missing_address(self, company_id: int) -> None:
+        """Task 3 writes structured fields to raw_json. Preserve existing CSV values."""
+        conn = self.conn()
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE companies SET
+                    postcode = COALESCE(NULLIF(btrim(postcode), ''), raw_json #>> '{postal_address,postcode}'),
+                    city = COALESCE(NULLIF(btrim(city), ''), raw_json #>> '{postal_address,city}'),
+                    street = COALESCE(NULLIF(btrim(street), ''), raw_json #>> '{postal_address,street}'),
+                    house_no = COALESCE(NULLIF(btrim(house_no), ''), raw_json #>> '{postal_address,house_no}')
+                WHERE id = %s AND status = 0
+            """, (company_id,))
+        conn.commit()
 
     def load_states(self, company_ids: list[int]) -> dict[int, dict[str, dict]]:
         if not company_ids:
@@ -308,11 +324,13 @@ def _tail(text: str | None, limit: int = 2000) -> str:
     return text[-limit:]
 
 
-def _run_tool(cmd: list[str]) -> dict:
+def _run_tool(cmd: list[str], *, env=None) -> dict:
     """Run a child tool; never trust the exit code, but capture diagnostics."""
     try:
         proc = subprocess.run(
             cmd, cwd=BASE_DIR, capture_output=True, text=True, check=True,
+            env={**(os.environ if env is None else env), 'PYTHONIOENCODING': 'utf-8'},
+            encoding='utf-8', errors='replace',
         )
         return {
             'returncode': proc.returncode,
@@ -365,6 +383,12 @@ class EnrichAdapter:
             detail = _tool_failure_detail(tool)
             return pl.StageResult(
                 pl.ENRICH, 'failed', 'company not found after enrich', detail)
+        if 'company_updated_at' in row and row['company_updated_at'] == company.get('company_updated_at'):
+            return pl.StageResult(pl.ENRICH, 'failed', 'enrich did not update company',
+                                  _tool_failure_detail(tool))
+        if row.get('status') == 0 and not pl.address_complete(row):
+            self.db.fill_missing_address(company['id'])
+            row = self.db.fetch_company(company['id'])
         result = pl.evaluate_enrich(row)
         if result.status == 'failed':
             if tool.get('error'):
@@ -393,16 +417,34 @@ class RecordAdapter:
         return cmd
 
     def run(self, company: Mapping) -> pl.StageResult:
-        tool = _run_tool(self.build_command(company))
+        before = self.db.fetch_company(company['id'])
+        env = None
+        if before and pl.is_non_empty(before.get('video_url')):
+            # Task 5 skips existing videos. Scope the empty view to this
+            # process only and leave the original upload available throughout.
+            env = os.environ.copy()
+            env['PGOPTIONS'] = (env.get('PGOPTIONS', '') +
+                                ' -c search_path=pipeline_record,public').strip()
+        tool = _run_tool(self.build_command(company), env=env)
         row = self.db.fetch_company(company['id'])
-        if row is not None and pl.is_non_empty(row.get('video_url')):
+        if row and pl.is_non_empty(row.get('video_url')) and (
+                not before or row['video_url'] != before.get('video_url')
+                or row.get('video_updated_at') != before.get('video_updated_at')):
             return pl.StageResult(
                 pl.RECORD, 'done', 'video available',
                 {'video_url': row['video_url']},
             )
         detail = _tool_failure_detail(tool)
-        message = tool.get('error') or (
-            f"no video after record (exit {tool.get('returncode')})")
+        message = f"no new video after record (exit {tool.get('returncode')})"
+        for line in reversed(tool.get('stdout', '').splitlines()):
+            if line.startswith('{'):
+                try:
+                    outcome = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(outcome, dict) and outcome.get('error'):
+                    message = str(outcome['error'])
+                    break
         return pl.StageResult(pl.RECORD, 'failed', message, detail)
 
 
@@ -430,9 +472,12 @@ class LinkAdapter:
         return cmd
 
     def run(self, company: Mapping) -> pl.StageResult:
+        before = self.db.fetch_company(company['id']) if self.force else None
         tool = _run_tool(self.build_command(company))
         row = self.db.fetch_company(company['id'])
-        if row is not None and pl.is_non_empty(row.get('link_token')):
+        if row and pl.is_non_empty(row.get('link_token')) and (
+                not before or row['link_token'] != before.get('link_token')
+                or row.get('company_updated_at') != before.get('company_updated_at')):
             from make_video_links import build_watch_url
             token = row['link_token']
             return pl.StageResult(
@@ -442,7 +487,7 @@ class LinkAdapter:
             )
         detail = _tool_failure_detail(tool)
         message = tool.get('error') or (
-            f"no link_token after link (exit {tool.get('returncode')})")
+            f"link_token was not written (exit {tool.get('returncode')})")
         return pl.StageResult(pl.LINK, 'failed', message, detail)
 
 
@@ -643,7 +688,7 @@ def execute_pipeline(
         planned.stage == pl.ENRICH and planned.action == 'run'
         for plan in plans.values() for planned in plan
     )
-    executor = ThreadPoolExecutor(max_workers=max(1, workers)) if any_enrich else None
+    executor = ThreadPoolExecutor(max_workers=max(1, workers)) if any_enrich and not stop_on_first else None
 
     def _enrich_job(comp: Mapping) -> pl.StageResult:
         try:
@@ -674,32 +719,19 @@ def execute_pipeline(
                 stage = planned.stage
 
                 if failed_stage is not None:
-                    existing = states.get(cid, {}).get(stage)
-                    if (planned.action == 'skip' and planned.reason == 'state'
-                            and existing):
-                        existing_status = existing.get('status', 'skipped')
-                        rendered = pl.report_status_for_result(
-                            existing_status, existing.get('detail'))
-                    else:
-                        db.mark_state(cid, stage, 'skipped', error=None,
-                                      detail={'reason': 'blocked'})
-                        rendered = 'blocked'
+                    db.mark_state(cid, stage, 'skipped', error=None,
+                                  detail={'reason': 'blocked'})
+                    rendered = 'blocked'
                     entry['stages'][stage] = rendered
                     pl.count_report_status(summary, stage, rendered)
                     log(f'[{name}] {stage}: {rendered} (blocked by {failed_stage})')
                     continue
 
                 if planned.action == 'skip':
-                    if planned.reason == 'state':
-                        existing = states.get(cid, {}).get(stage) or {}
-                        existing_status = existing.get('status', 'skipped')
-                        rendered = pl.report_status_for_result(
-                            existing_status, existing.get('detail'))
-                    else:
+                    if planned.reason != 'state':
                         db.mark_state(cid, stage, 'skipped', error=None,
                                       detail={'reason': planned.reason})
-                        rendered = ('blocked' if planned.reason == 'blocked'
-                                    else 'skipped')
+                    rendered = 'blocked' if planned.reason == 'blocked' else 'skipped'
                     entry['stages'][stage] = rendered
                     pl.count_report_status(summary, stage, rendered)
                     log(f'[{name}] {stage}: {rendered} ({planned.reason})')
@@ -733,9 +765,16 @@ def execute_pipeline(
                     entry_error = result.message or 'failed'
                     if stop_on_first:
                         aborted = True
-                        break
 
             snapshot = db.fetch_company(cid)
+            if snapshot and force_stage and entry['stages'].get(force_stage) == 'done':
+                fields = {pl.ENRICH: pl.ADDRESS_FIELDS,
+                          pl.RECORD: ('video_url', 'video_updated_at')}.get(force_stage, ())
+                if any(snapshot.get(key) != c.get(key) for key in fields):
+                    for dependent in pl.STAGES[pl.STAGES.index(force_stage) + 1:]:
+                        if dependent not in entry['stages'] and dependent in states.get(cid, {}):
+                            db.mark_state(cid, dependent, 'pending',
+                                          detail={'reason': 'upstream_changed'})
             if snapshot is not None:
                 if pl.is_non_empty(snapshot.get('video_url')):
                     entry['video_url'] = snapshot['video_url']

@@ -79,6 +79,12 @@ SCHEMA_FALLBACK_SQL = '''
     CREATE INDEX IF NOT EXISTS idx_companies_status ON companies(status);
     CREATE INDEX IF NOT EXISTS idx_companies_name ON companies(company_name);
 
+    -- Only the forced recorder uses this search_path. Uploads and viewers
+    -- keep using public.videos, even if the recorder crashes before upload.
+    CREATE SCHEMA IF NOT EXISTS pipeline_record;
+    CREATE OR REPLACE VIEW pipeline_record.videos AS
+        SELECT company_name, video_url FROM public.videos WHERE FALSE;
+
     CREATE TABLE IF NOT EXISTS pipeline_state (
         id          SERIAL PRIMARY KEY,
         company_id  INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,

@@ -1,17 +1,17 @@
 {
-  "run_id": 8,
+  "run_id": 13,
   "status": "completed",
   "total": 1,
   "summary": {
     "enrich": {
-      "done": 0,
-      "skipped": 1,
+      "done": 1,
+      "skipped": 0,
       "failed": 0,
       "blocked": 0
     },
     "record": {
-      "done": 0,
-      "skipped": 1,
+      "done": 1,
+      "skipped": 0,
       "failed": 0,
       "blocked": 0
     },
@@ -24,14 +24,14 @@
   },
   "companies": [
     {
-      "company_name": "nutrimmun GmbH",
+      "company_name": "Local Test GmbH",
       "stages": {
-        "enrich": "skipped",
-        "record": "skipped",
+        "enrich": "done",
+        "record": "done",
         "link": "done"
       },
-      "video_url": "http://localhost:8010/media/nutrimmun_GmbH.webm",
-      "watch_url": "http://localhost:8000/watch?id=a26a7bb694fb53c3d11ba855f95fe0e73e524cb8a5b63a47997f0f012b60d995"
+      "video_url": "http://127.0.0.1:8010/media/Local_Test_GmbH.webm",
+      "watch_url": "http://127.0.0.1:8010/watch?id=d1c3c0817ccff1ef4ffdd4c786d5712cb7dba20a4b251369a0835e294ee43906"
     }
   ]
 }

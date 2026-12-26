@@ -362,21 +362,13 @@ def test_plan_force_and_force_stage():
     assert actions(forced_all) == [(s, 'run', '') for s in pl.STAGES]
 
     only_record = pl.plan_stages(row, states, force_stage='record')
-    assert actions(only_record) == [
-        ('enrich', 'skip', 'state'),
-        ('record', 'run', ''),
-        ('link', 'skip', 'state'),
-    ]
+    assert actions(only_record) == [('record', 'run', '')]
 
     # force-stage record on a satisfied video+link row runs only record
     satisfied_no_state = complete_row(
         1, 'A', video_url='http://x/v.webm', link_token='t' * 64)
     only_record_no_state = pl.plan_stages(satisfied_no_state, force_stage='record')
-    assert actions(only_record_no_state) == [
-        ('enrich', 'skip', 'gate'),
-        ('record', 'run', ''),
-        ('link', 'skip', 'gate'),
-    ]
+    assert actions(only_record_no_state) == [('record', 'run', '')]
 
 
 def test_force_still_cannot_enrich_no_website_company():
@@ -593,7 +585,12 @@ def test_stop_on_first_aborts_batch():
     assert db.runs[0]['status'] == 'aborted'
     assert adapters[pl.ENRICH].calls == ['First']
     assert [c['company_name'] for c in report['companies']] == ['First']
-    assert report['companies'][0]['stages'] == {'enrich': 'failed'}
+    assert report['companies'][0]['stages'] == {
+        'enrich': 'failed', 'record': 'blocked', 'link': 'blocked'}
+    for stage in ('record', 'link'):
+        assert db.states[(1, stage)]['detail'] == {'reason': 'blocked'}
+        assert report['summary'][stage]['blocked'] == 1
+    assert not any(cid == 2 for cid, stage in db.states)
 
 
 def test_keyboard_interrupt_marks_run_aborted_and_propagates():
@@ -729,18 +726,19 @@ def test_resume_skips_finished_stages_and_retries_failed():
     assert adapters[pl.ENRICH].calls == []
     assert order == [('Resume GmbH', 'record'), ('Resume GmbH', 'link')]
     assert report['companies'][0]['stages'] == {
-        'enrich': 'done', 'record': 'done', 'link': 'done',
+        'enrich': 'skipped', 'record': 'done', 'link': 'done',
     }
-    assert report['summary']['enrich']['done'] == 1
+    assert report['summary']['enrich']['skipped'] == 1
 
     # Second invocation: everything is terminal, nothing runs again.
     order.clear()
     second = rp.execute_pipeline(db, adapters, log=lambda _msg: None)
     assert order == []
     assert second['companies'][0]['stages'] == {
-        'enrich': 'done', 'record': 'done', 'link': 'done',
+        'enrich': 'skipped', 'record': 'skipped', 'link': 'skipped',
     }
-    assert second['summary']['record']['done'] == 1
+    assert second['summary']['record']['done'] == 0
+    assert all(db.states[(1, stage)]['status'] == 'done' for stage in pl.STAGES)
 
 
 def test_stale_running_state_is_reset_and_rerun():
@@ -901,7 +899,10 @@ def test_record_adapter_verifies_video_row(monkeypatch):
     cmd = adapter_with_output.build_command(company)
     assert cmd[-2:] == ['--output', '/tmp/pipeline_capture.json']
 
-    db.update_company(1, video_url='http://localhost:8000/media/ACME_GmbH.webm')
+    def upload(cmd, **kwargs):
+        db.update_company(1, video_url='http://localhost:8000/media/ACME_GmbH.webm')
+        return _Completed()
+    monkeypatch.setattr(rp.subprocess, 'run', upload)
     done = adapter.run(company)
     assert done.status == 'done'
     assert done.detail['video_url'].endswith('ACME_GmbH.webm')
@@ -1041,3 +1042,81 @@ def test_main_returns_zero_when_no_companies_match(monkeypatch, tmp_path):
     assert report['status'] == 'completed'
     assert report['total'] == 0
     assert db.runs[0]['status'] == 'completed'
+
+
+def test_force_only_selected_stage_and_replan_link():
+    assert actions(pl.plan_stages(make_row(1, 'Raw'), force_stage='record')) == [
+        ('record', 'run', '')]
+    db = FakePipelineDB([complete_row(1, 'A', video_url='old')],
+                        states={(1, 'link'): 'done'})
+    order = []
+    adapters = make_success_adapters(db, order)
+    rp.execute_pipeline(db, adapters, force_stage='record')
+    assert order == [('A', 'record')]
+    assert db.states[(1, 'link')]['status'] == 'pending'
+    rp.execute_pipeline(db, adapters)
+    assert order == [('A', 'record'), ('A', 'link')]
+
+
+@pytest.mark.parametrize('legacy', [True, False])
+def test_late_video_unblocks_link(legacy):
+    db = FakePipelineDB([complete_row(1, 'A')])
+    adapters = make_success_adapters(db)
+    if legacy:
+        db.mark_state(1, 'link', 'skipped', detail={'reason': 'gate'})
+    else:
+        report = rp.execute_pipeline(db, adapters, stages=['link'])
+        assert report['summary']['link']['blocked'] == 1
+        assert not adapters['link'].calls
+    db.update_company(1, video_url='video')
+    rp.execute_pipeline(db, adapters)
+    assert adapters['link'].calls == ['A']
+
+
+def test_record_requires_fresh_upload_and_scopes_view(monkeypatch):
+    db = FakePipelineDB([complete_row(1, 'A', video_url='same')])
+    adapter = rp.RecordAdapter(db)
+    def run(cmd, **kwargs):
+        assert 'search_path=pipeline_record,public' in kwargs['env']['PGOPTIONS']
+        assert '--company' in cmd
+        return _Completed()
+    monkeypatch.setattr(rp.subprocess, 'run', run)
+    assert adapter.run(db.fetch_company(1)).status == 'failed'
+    assert db.fetch_company(1)['video_url'] == 'same'
+
+    def upload(cmd, **kwargs):
+        db.update_company(1, video_updated_at=2)
+        return run(cmd, **kwargs)
+    monkeypatch.setattr(rp.subprocess, 'run', upload)
+    assert adapter.run(db.fetch_company(1)).status == 'done'
+
+
+def test_enrich_projects_task3_address_before_verification(monkeypatch):
+    db = FakePipelineDB([make_row(1, 'A', city='Berlin', company_updated_at=1)])
+    def enrich(cmd, **kwargs):
+        db.update_company(1, status=0, company_updated_at=2)
+        return _Completed()
+
+    def fill(cid):
+        db.update_company(cid, postcode='10115', street='Test', house_no='1')
+
+    monkeypatch.setattr(rp.subprocess, 'run', enrich)
+    monkeypatch.setattr(db, 'fill_missing_address', fill, raising=False)
+    adapter = rp.EnrichAdapter(db)
+    assert adapter.run(db.fetch_company(1)).status == 'done'
+    assert db.fetch_company(1)['city'] == 'Berlin'
+    assert adapter.run(db.fetch_company(1)).status == 'failed'
+
+
+def test_forced_link_requires_write_even_if_token_already_exists(monkeypatch):
+    db = FakePipelineDB([complete_row(1, 'A', video_url='url', link_token='old',
+                                     company_updated_at=1)])
+    adapter = rp.LinkAdapter(db, force=True)
+    monkeypatch.setattr(rp.subprocess, 'run', lambda *a, **kw: _Completed())
+    assert adapter.run(db.fetch_company(1)).status == 'failed'
+
+    def refresh(cmd, **kwargs):
+        db.update_company(1, company_updated_at=2)
+        return _Completed()
+    monkeypatch.setattr(rp.subprocess, 'run', refresh)
+    assert adapter.run(db.fetch_company(1)).status == 'done'

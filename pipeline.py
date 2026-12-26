@@ -252,6 +252,8 @@ def plan_stages(
             if stage not in STAGE_SET:
                 raise ValueError(f'unknown stage: {stage!r}')
             forced.add(stage)
+        if not force:
+            requested = [stage for stage in requested if stage in forced]
 
     state = normalize_state(state_rows)
     company_status = _get(row, 'status')
@@ -269,7 +271,7 @@ def plan_stages(
 
         if company_status == NO_WEBSITE_STATUS and stage in (ENRICH, RECORD):
             plan.append(PlannedStage(stage, 'skip', 'no_website'))
-            if stage == RECORD:
+            if stage == RECORD and not has_video:
                 blocked = True
             continue
 
@@ -286,6 +288,11 @@ def plan_stages(
                 # No video yet: link becomes runnable only if record is planned.
                 gate = record_will_run
 
+        # A missing prerequisite is temporary, including on a link-only run.
+        if stage == LINK and not (has_video or record_will_run):
+            plan.append(PlannedStage(stage, 'skip', 'blocked'))
+            continue
+
         if stage in forced:
             plan.append(PlannedStage(stage, 'run'))
             if stage == RECORD:
@@ -293,7 +300,11 @@ def plan_stages(
             continue
 
         existing = state.get(stage)
-        if existing and is_terminal_state(existing.get('status'), existing.get('detail')):
+        # Recover legacy gate skips written before the video existed.
+        late_video = (stage == LINK and gate and existing
+                      and existing['status'] == 'skipped'
+                      and existing['detail'].get('reason') == 'gate')
+        if existing and not late_video and is_terminal_state(existing['status'], existing['detail']):
             plan.append(PlannedStage(stage, 'skip', 'state'))
             continue
 
